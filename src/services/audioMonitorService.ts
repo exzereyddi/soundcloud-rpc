@@ -16,9 +16,23 @@ export const audioMonitorScript = `
   let isCurrentTrackLiked = false;
   let elapsedObserver = null;
   
-  function getTrackInfo() {
+  function getPlayState() {
     const playButton = document.querySelector('.playControls__play');
-    const isPlaying = playButton ? playButton.classList.contains('playing') : false;
+    if (!playButton) return false;
+    const cls = playButton.className || '';
+    if (/\b(playing|is-playing|isPlaying)\b/.test(cls)) return true;
+    if (/\b(paused|is-paused|isPaused)\b/.test(cls)) return false;
+    const label = (playButton.getAttribute('aria-label') || playButton.getAttribute('title') || '').toLowerCase();
+    if (label.includes('pause')) return true;
+    if (label.includes('play')) return false;
+    // fallback: the play icon swaps to a pause icon when active
+    const svg = playButton.querySelector('svg');
+    if (svg && /pause/i.test(svg.outerHTML)) return true;
+    return false;
+  }
+
+  function getTrackInfo() {
+    const isPlaying = getPlayState();
     
     const authorEl = document.querySelector('.playbackSoundBadge__lightLink');
     const artworkEl = document.querySelector('.playbackSoundBadge__avatar .image__lightOutline span');

@@ -1,5 +1,5 @@
 import { app, ipcMain } from 'electron';
-import { readFileSync, existsSync, readdirSync, statSync, watch } from 'fs';
+import { readFileSync, writeFileSync, existsSync, readdirSync, statSync, watch } from 'fs';
 import { join, basename, extname } from 'path';
 import type ElectronStore from 'electron-store';
 import { EventEmitter } from 'events';
@@ -41,8 +41,33 @@ export class ThemeService {
                 require('fs').mkdirSync(this.themesPath, { recursive: true });
                 console.log(`Created themes directory at: ${this.themesPath}`);
             }
+            this.seedBundledThemes();
         } catch (error) {
             console.error('Failed to create themes directory:', error);
+        }
+    }
+
+    /** Copies bundled themes into the user themes folder on first run. */
+    private seedBundledThemes(): void {
+        try {
+            const bundledDir = app.isPackaged
+                ? join(process.resourcesPath, 'assets', 'themes')
+                : join(app.getAppPath(), 'assets', 'themes');
+            if (!existsSync(bundledDir)) return;
+            const existing = readdirSync(this.themesPath).filter((f) => extname(f).toLowerCase() === '.css');
+            if (existing.length > 0) return;
+            for (const file of readdirSync(bundledDir)) {
+                if (extname(file).toLowerCase() !== '.css') continue;
+                try {
+                    const css = readFileSync(join(bundledDir, file), 'utf-8');
+                    writeFileSync(join(this.themesPath, file), css);
+                    console.log(`Seeded bundled theme: ${file}`);
+                } catch {
+                    // ignore single theme copy failure
+                }
+            }
+        } catch (error) {
+            console.error('Failed to seed bundled themes:', error);
         }
     }
 
@@ -145,13 +170,14 @@ export class ThemeService {
     }
 
     private setupIpcHandlers(): void {
-        ipcMain.handle('get-custom-themes', () => {
-            return Array.from(this.customThemes.values()).map((theme) => ({
-                name: theme.name,
-                filePath: theme.filePath,
-                metadata: theme.metadata,
-            }));
-        });
+    ipcMain.handle('get-custom-themes', () => {
+        return Array.from(this.customThemes.values()).map((theme) => ({
+            name: theme.name,
+            displayName: theme.metadata.name || theme.name,
+            filePath: theme.filePath,
+            metadata: theme.metadata,
+        }));
+    });
 
         ipcMain.handle('get-current-custom-theme', () => {
             return this.currentCustomTheme;

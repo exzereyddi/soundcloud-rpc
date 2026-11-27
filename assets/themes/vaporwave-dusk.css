@@ -1,0 +1,39 @@
+/*
+ @name Vaporwave Dusk
+ @author soundcloud-rpc mods
+ @version 1.0.0
+ @description Тёмная тема с розово-фиолетовыми акцентами, эстетика vaporwave
+ @license MIT
+*/
+html, body, .l-container, .l-fullHeight {
+  background: #120a1a !important;
+}
+.l-main, .l-content, .l-about, .sound__soundActions {
+  background-color: #120a1a !important;
+}
+a, .sc-link-primary, .soundTitle__title {
+  color: #f2c4ff !important;
+}
+.sc-button, .sc-button-medium {
+  background-color: #241130 !important;
+  color: #ffc9f2 !important;
+}
+.sc-button-play, .playButton, .playControl {
+  background-image: linear-gradient(135deg, #6a2c91, #b43ec8) !important;
+  color: #fff !important;
+}
+.playbackSoundBadge__title, .playbackSoundBadge__lightLink {
+  color: #ffd6fa !important;
+}
+.sc-border-light, .soundList__item {
+  border-color: #3a1a4d !important;
+}
+.header__logoLink svg {
+  filter: hue-rotate(240deg) saturate(1.4);
+}
+.waveform__layer {
+  background: transparent !important;
+}
+.sc-ministats-plays span, .sc-ministats-small {
+  color: #d9a6e8 !important;
+}

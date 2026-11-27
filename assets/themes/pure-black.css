@@ -1,0 +1,25 @@
+/*
+ @name Pure Black
+ @author soundcloud-rpc mods
+ @version 1.0.0
+ @description Чистый чёрный без оранжевых стен — максимум AMOLED
+ @license MIT
+*/
+html, body, .l-container, .l-fullHeight {
+  background: #000 !important;
+}
+.l-main, .l-content, .sound__soundActions {
+  background-color: #000 !important;
+}
+a, .sc-link-primary, .soundTitle__title {
+  color: #e8e8ee !important;
+}
+.sc-button-play, .playButton {
+  background: #222 !important;
+}
+.playbackSoundBadge__avatar, .waveform__layer {
+  filter: saturate(0.85);
+}
+.g-opttain, .l-hero, .l-stats {
+  background: #050505 !important;
+}

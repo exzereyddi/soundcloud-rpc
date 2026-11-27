@@ -7,6 +7,7 @@ import {
     Tray,
     nativeImage,
     shell,
+    dialog,
     components,
     type IpcMainEvent,
 } from 'electron';
@@ -27,6 +28,10 @@ import { ShortcutService } from './services/shortcutService';
 import { PluginService } from './services/pluginService';
 import { audioMonitorScript } from './services/audioMonitorService';
 import { showHomepageConfirmDialog, updateDialogBounds } from './settings/confirmPopup';
+import { CacheService } from './services/cacheService';
+import { ScrollResumeService } from './services/scrollResumeService';
+import { LanServerService } from './services/lanServerService';
+import * as enTranslations from './i18n/en.json';
 import type { TrackInfo } from './types';
 import { validateTrackUpdatePayload } from './validation';
 import path = require('path');
@@ -35,6 +40,45 @@ import { platform } from 'os';
 const Store = require('electron-store');
 const { autoUpdater } = require('electron-updater');
 const windowStateManager = require('electron-window-state');
+
+// === Portable mode: keep every bit of app data next to the executable ===
+// 1) electron-builder's portable stub sets PORTABLE_EXECUTABLE_DIR
+// 2) an unpacked build can drop a "PORTABLE.DATA" marker next to the exe;
+//    the marker can contain a relative path to the Data folder (e.g. "..\Data")
+const isPortable = !!process.env.PORTABLE_EXECUTABLE_DIR || (() => {
+    try {
+        if (!app.isPackaged) return false;
+        return existsSync(path.join(path.dirname(app.getPath('exe')), 'PORTABLE.DATA'));
+    } catch {
+        return false;
+    }
+})();
+export const isPortableBuild = isPortable;
+if (isPortable) {
+    let portableDataDir: string;
+    if (process.env.PORTABLE_EXECUTABLE_DIR) {
+        portableDataDir = path.join(process.env.PORTABLE_EXECUTABLE_DIR as string, 'Data');
+    } else {
+        const exeDir = path.dirname(app.getPath('exe'));
+        const marker = path.join(exeDir, 'PORTABLE.DATA');
+        let raw = '';
+        try {
+            raw = readFileSync(marker, 'utf-8').trim();
+        } catch {
+            raw = '';
+        }
+        portableDataDir = raw ? path.resolve(exeDir, raw) : path.join(exeDir, 'Data');
+    }
+    try {
+        mkdirSync(portableDataDir, { recursive: true });
+    } catch (error) {
+        console.error('Failed to create portable data dir:', error);
+    }
+    app.setPath('userData', portableDataDir);
+    app.setPath('cache', path.join(portableDataDir, 'Cache'));
+}
+
+// unused placeholder removed
 
 export const RESOURCES_PATH = app.isPackaged
     ? path.join(process.resourcesPath, 'assets')
@@ -87,6 +131,9 @@ let proxyService: ProxyService;
 let presenceService: PresenceService;
 let lastFmService: LastFmService;
 let webhookService: WebhookService;
+let cacheService: CacheService;
+let scrollResumeService: ScrollResumeService;
+let lanServer: LanServerService;
 let translationService: TranslationService;
 let thumbarService: ThumbarService;
 let themeService: ThemeService;
@@ -160,6 +207,11 @@ let displaySCSmallIcon = store.get('displaySCSmallIcon') as boolean;
 
 // Update handling
 function setupUpdater() {
+    if (isPortable) {
+        console.log('Portable build detected, auto-updater disabled');
+        return;
+    }
+
     if (!store.get('autoUpdaterEnabled', true)) {
         console.log('Auto-updater disabled by user setting');
         return;
@@ -226,6 +278,20 @@ function installDesktopFile() {
 }
 
 // tray setup
+// Accept-Language follows the manually selected app language
+function acceptLanguageHeader(): string {
+    switch (String(store.get('appLanguage', 'en'))) {
+        case 'ru':
+            return 'ru-RU,ru;q=0.9';
+        case 'es':
+            return 'es-ES,es;q=0.9';
+        case 'pt-BR':
+            return 'pt-BR,pt;q=0.9';
+        default:
+            return 'en-US,en;q=0.9';
+    }
+}
+
 function setupTray() {
     if (tray) {
         tray.destroy();
@@ -301,16 +367,12 @@ function setupTray() {
 // update language when retrieved from web page
 async function getLanguage() {
     if (!contentView) return;
-    const langInfo = await contentView.webContents.executeJavaScript(`
-        const langEl = document.querySelector('html');
-        new Promise(resolve => {
-            resolve({
-                lang: langEl ? langEl.getAttribute('lang') : 'en',
-            });
-        })
-    `);
 
-    translationService.setLanguage(langInfo.lang);
+    // Language is always manual. Default: English.
+    if (!store.has('appLanguage')) {
+        store.set('appLanguage', 'en');
+    }
+    translationService.setLanguage(String(store.get('appLanguage', 'en')) as any);
 }
 
 // browser window config
@@ -358,7 +420,7 @@ function createBrowserWindow(windowState: any): BrowserWindow {
 
         const headers = {
             ...details.requestHeaders,
-            'Accept-Language': 'en-US,en;q=0.9',
+            'Accept-Language': acceptLanguageHeader(),
             Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8',
             'sec-ch-ua': '"Not_A Brand";v="8", "Chromium";v="120", "Google Chrome";v="120"',
             'sec-ch-ua-mobile': '?0',
@@ -614,6 +676,7 @@ async function init() {
             sandbox: false,
             webSecurity: true,
             allowRunningInsecureContent: false,
+            backgroundThrottling: false,
             nodeIntegrationInSubFrames: false,
             nodeIntegrationInWorker: false,
             devTools: devMode,
@@ -635,6 +698,7 @@ async function init() {
 
     // Initialize services
     translationService = new TranslationService();
+    translationService.setLanguage(String(store.get('appLanguage', 'en')) as any);
     themeService = new ThemeService(store);
     pluginService = new PluginService(store);
     pluginService.setContentView(contentView);
@@ -645,12 +709,116 @@ async function init() {
     notificationManager = new NotificationManager(mainWindow);
     settingsManager = new SettingsManager(mainWindow, store, translationService);
     proxyService = new ProxyService(mainWindow, store, queueToastNotification);
-    presenceService = new PresenceService(store, translationService);
+    presenceService = new PresenceService(store, translationService, (message) => {
+        cacheService?.logExternal(message);
+    });
     lastFmService = new LastFmService(contentView, store);
     webhookService = new WebhookService(store);
     shortcutService = new ShortcutService(mainWindow);
     shortcutService.attachToWebContents(contentView.webContents);
     if (platform() === 'win32') thumbarService = new ThumbarService(translationService);
+
+    // Persistent caches (audio + artwork + played set)
+    cacheService = new CacheService(store);
+    cacheService.registerProtocol();
+
+    // Scroll position memory: records the first visible track per list URL
+    scrollResumeService = new ScrollResumeService();
+    ipcMain.on('soundcloud:scroll-state', (event, payload) => {
+        try {
+            if (event.sender !== contentView.webContents) return;
+            if (!payload || typeof payload !== 'object') return;
+            const key = String(payload.key ?? '');
+            const href = String(payload.href ?? '');
+            if (!/^\/[A-Za-z0-9_\-.\/?=&%]{0,200}$/.test(key)) return;
+            if (!/^\/[A-Za-z0-9_\-.\/]{1,200}$/.test(href)) return;
+            scrollResumeService.save(key, href);
+        } catch (error) {
+            console.error('[scroll] invalid scroll state:', error);
+        }
+    });
+
+    // LAN API: what's playing + cache stats for anyone on the network
+    lanServer = new LanServerService(
+        store,
+        () => lastTrackInfo,
+        () => cacheService?.getStats() ?? null,
+        (url) => cacheService?.getArtPath(url) ?? null,
+    );
+
+    // Export session cookies to a file (portable login transfer)
+    ipcMain.on('export-session', async (event) => {
+        try {
+            const settingsView = settingsManager.getView();
+            if (!settingsView || event.sender !== settingsView.webContents) return;
+            const result = await dialog.showSaveDialog(mainWindow, {
+                defaultPath: 'soundcloud-session.json',
+                filters: [{ name: 'JSON', extensions: ['json'] }],
+            });
+            if (result.canceled || !result.filePath) return;
+            const cookies = await contentView.webContents.session.cookies.get({});
+            const payload = {
+                version: 1,
+                exportedAt: new Date().toISOString(),
+                account: store.get('currentAccountId', 'default'),
+                cookies,
+            };
+            writeFileSync(result.filePath, JSON.stringify(payload, null, 1));
+            console.log(`[session] exported ${cookies.length} cookies -> ${result.filePath}`);
+        } catch (error) {
+            console.error('[session] export failed:', error);
+        }
+    });
+
+    // Import session cookies from a file
+    ipcMain.on('import-session', async (event) => {
+        try {
+            const settingsView = settingsManager.getView();
+            if (!settingsView || event.sender !== settingsView.webContents) return;
+            const result = await dialog.showOpenDialog(mainWindow, {
+                filters: [{ name: 'JSON', extensions: ['json'] }],
+                properties: ['openFile'],
+            });
+            if (result.canceled || !result.filePaths?.length) return;
+            const data = JSON.parse(readFileSync(result.filePaths[0], 'utf-8'));
+            if (!Array.isArray(data.cookies)) return;
+            const ses = contentView.webContents.session;
+            let restored = 0;
+            for (const c of data.cookies) {
+                try {
+                    const domain = String(c.domain ?? 'soundcloud.com').replace(/^\./, '');
+                    await ses.cookies.set({
+                        url: `https://${domain}${c.path ?? '/'}`,
+                        name: String(c.name),
+                        value: String(c.value),
+                        domain: c.domain,
+                        path: c.path,
+                        secure: !!c.secure,
+                        httpOnly: !!c.httpOnly,
+                        expirationDate: c.expirationDate,
+                        sameSite: c.sameSite,
+                    } as any);
+                    restored++;
+                } catch {
+                    // skip invalid cookie
+                }
+            }
+            console.log(`[session] imported ${restored}/${data.cookies.length} cookies, reloading`);
+            contentView.webContents.loadURL('https://soundcloud.com/discover');
+        } catch (error) {
+            console.error('[session] import failed:', error);
+        }
+    });
+
+    ipcMain.on('open-data-folder', (event) => {
+        try {
+            const settingsView = settingsManager.getView();
+            if (!settingsView || event.sender !== settingsView.webContents) return;
+            shell.openPath(app.getPath('userData'));
+        } catch (error) {
+            console.error('[data] open folder failed:', error);
+        }
+    });
 
     setupMemoryPressureHandler();
 
@@ -737,7 +905,7 @@ async function init() {
         }
         const headers = {
             ...details.requestHeaders,
-            'Accept-Language': 'en-US,en;q=0.9',
+            'Accept-Language': acceptLanguageHeader(),
             Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8',
             'sec-ch-ua': '"Not_A Brand";v="8", "Chromium";v="120", "Google Chrome";v="120"',
             'sec-ch-ua-mobile': '?0',
@@ -772,8 +940,46 @@ async function init() {
         updateNavigationState();
     });
 
+    let scrollRestoreTimer: ReturnType<typeof setTimeout> | null = null;
+    function isScrollResumeExcluded(key: string): boolean {
+        const raw = String(store.get('scrollResumeExclude', '') || '').toLowerCase();
+        if (!raw.trim()) return false;
+        const keyLow = key.toLowerCase();
+        return raw
+            .split(/[,\s]+/)
+            .map((s) => s.trim())
+            .filter(Boolean)
+            .some((entry) => keyLow === entry || keyLow.startsWith(entry + '/'));
+    }
+    function scheduleScrollRestore() {
+        if (!store.get('scrollResumeEnabled', true) || !scrollResumeService) return;
+        if (scrollRestoreTimer) clearTimeout(scrollRestoreTimer);
+        scrollRestoreTimer = setTimeout(() => {
+            scrollRestoreTimer = null;
+            try {
+                const currentUrl = new URL(contentView.webContents.getURL());
+                const key = currentUrl.pathname + currentUrl.search;
+                if (isScrollResumeExcluded(key)) return;
+                const savedHref = scrollResumeService.get(key);
+                if (!savedHref) return;
+                contentView.webContents
+                    .executeJavaScript(scrollResumeService.getRestoreScript(savedHref), true)
+                    .then((result: string) => {
+                        console.log(`[scroll] ${result}`);
+                        if (typeof result === 'string' && result.startsWith('not-found:')) {
+                            scrollResumeService.remove(key);
+                        }
+                    })
+                    .catch(() => undefined);
+            } catch (error) {
+                // restore is best-effort only
+            }
+        }, 1200);
+    }
+
     contentView.webContents.on('did-navigate-in-page', () => {
         updateNavigationState();
+        scheduleScrollRestore();
     });
 
     // Listen for page load events to manage refresh state
@@ -783,6 +989,55 @@ async function init() {
         }
     });
 
+    function showOfflinePage() {
+        if (!cacheService) return;
+        try {
+            const tracks = cacheService.getAudioList().slice(-60).reverse();
+            const items = tracks
+                .map(
+                    (item, index) => `
+                    <div class="row" data-file="${encodeURIComponent(item.file)}" data-urn="${encodeURIComponent(item.urn)}">
+                        <button class="play" onclick="playIndex(${index})">▶</button>
+                        <span class="name">${item.urn.replace('soundcloud:tracks:', 'Трек #')}</span>
+                    </div>`,
+                )
+                .join('');
+            const fileList = tracks.map((item) => encodeURIComponent(item.file)).join('|');
+            const html = `<!doctype html><html><head><meta charset="utf-8">
+<style>
+ body{background:#0e0e12;color:#eee;font-family:system-ui,sans-serif;margin:0;padding:40px 0}
+ .wrap{max-width:520px;margin:0 auto;padding:0 20px}
+ h1{font-size:22px} .sub{color:#8a8a95;margin-bottom:24px}
+ .row{display:flex;align-items:center;gap:12px;padding:10px 12px;border-radius:8px;background:#17171c;margin-bottom:6px}
+ .row:hover{background:#1d1d24}
+ .name{font-size:14px;flex:1}
+ .play{background:#ff5500;color:#fff;border:none;border-radius:50%;width:34px;height:34px;font-size:13px;cursor:pointer}
+ .btn{display:inline-block;padding:9px 16px;border-radius:6px;background:#2a2a33;color:#fff;text-decoration:none;margin-bottom:24px}
+ audio{width:100%;margin-top:18px}
+</style></head><body><div class="wrap">
+<h1>Нет сети — офлайн-режим</h1>
+<div class="sub">Треки уже в кеше, играй сколько влезет. Появится сеть — обнови страницу.</div>
+<a class="btn" href="https://soundcloud.com/discover">Повторить подключение</a>
+<div id="list">${items || '<div class="sub">Кеш аудио пока пустой — послушай что-нибудь, оно сохранится.</div>'}</div>
+<audio id="player" controls></audio>
+<script>
+const files = "${fileList}".split('|').filter(Boolean);
+function playIndex(i){
+  const f = decodeURIComponent(files[i]);
+  const p = document.getElementById('player');
+  p.src = 'sc-cache://audio/' + encodeURIComponent(f);
+  p.play();
+}
+</script>
+</div></body></html>`;
+            contentView.webContents.loadURL(
+                'data:text/html;charset=utf-8,' + encodeURIComponent(html),
+            );
+        } catch (error) {
+            console.error('[offline] failed to render offline page:', error);
+        }
+    }
+
     contentView.webContents.on('did-stop-loading', () => {
         if (headerView && headerView.webContents) {
             headerView.webContents.send('refresh-state-changed', false);
@@ -790,11 +1045,17 @@ async function init() {
         updateNavigationState();
     });
 
-    contentView.webContents.on('did-fail-load', () => {
+    contentView.webContents.on('did-fail-load', (_event, errorCode, _errorDescription, _url, isMainFrame) => {
         if (headerView && headerView.webContents) {
             headerView.webContents.send('refresh-state-changed', false);
         }
         updateNavigationState();
+        // Dark offline page instead of Chromium's white error screen.
+        // Network-related failures on the main frame only.
+        const networkErrors = new Set([-106, -105, -21, -102, -100, -118, -109, -3]);
+        if (isMainFrame && networkErrors.has(errorCode)) {
+            showOfflinePage();
+        }
     });
 
     // Initialize adblocker once
@@ -811,9 +1072,15 @@ async function init() {
                 },
             );
             blocker.enableBlockingInSession(contentView.webContents.session);
+            // Combined listener: our cache decides on media/artwork,
+            // the adblocker decides on everything else.
+            cacheService.hook(contentView.webContents.session, blocker);
         } catch (error) {
             console.error('Failed to initialize adblocker:', error);
+            cacheService.hook(contentView.webContents.session);
         }
+    } else {
+        cacheService.hook(contentView.webContents.session);
     }
 
     // Track if this is initial load
@@ -859,6 +1126,25 @@ async function init() {
 
             // Inject audio monitoring script
             await contentView.webContents.executeJavaScript(audioMonitorScript);
+
+            // Inject scroll-position recorder and try to restore the saved spot
+            if (store.get('scrollResumeEnabled', true) && scrollResumeService) {
+                await contentView.webContents.executeJavaScript(scrollResumeService.getContentScript());
+                const currentUrl = new URL(contentView.webContents.getURL());
+                const key = currentUrl.pathname + currentUrl.search;
+                const savedHref = isScrollResumeExcluded(key) ? undefined : scrollResumeService.get(key);
+                if (savedHref) {
+                    contentView.webContents
+                        .executeJavaScript(scrollResumeService.getRestoreScript(savedHref), true)
+                        .then((result: string) => {
+                            console.log(`[scroll] ${result}`);
+                            if (typeof result === 'string' && result.startsWith('not-found:')) {
+                                scrollResumeService.remove(key);
+                            }
+                        })
+                        .catch(() => undefined);
+                }
+            }
 
             // Re-inject all enabled plugin content scripts
             if (pluginService) {
@@ -912,6 +1198,27 @@ async function init() {
             }
         } else if (key === 'uiScale') {
             if (contentView) contentView.webContents.setZoomFactor(data.value);
+        } else if (key === 'lanApiEnabled' || key === 'lanApiPort') {
+            if (data.value === undefined) return;
+            if (key === 'lanApiPort') {
+                const port = String(data.value).trim();
+                if (port && !/^\d{1,5}$/.test(port)) return;
+            }
+            lanServer?.sync();
+        } else if (key === 'appLanguage') {
+            const lang = String(data.value ?? 'en');
+            store.set('appLanguage', lang);
+            translationService.setLanguage(lang as any);
+            settingsManager.updateTranslations(translationService);
+            // reload the SoundCloud page so Accept-Language kicks in for the site too
+            try {
+                const current = contentView.webContents.getURL();
+                if (current.startsWith('https://soundcloud.com')) {
+                    contentView.webContents.loadURL(current);
+                }
+            } catch (error) {
+                console.error('[language] reload failed:', error);
+            }
         } else if (key === 'autoUpdaterEnabled') {
             if (data.value) {
                 setupUpdater();
@@ -1414,6 +1721,12 @@ app.on('before-quit', () => {
     if (shortcutService) {
         shortcutService.destroy();
     }
+    if (scrollResumeService) {
+        scrollResumeService.flush();
+    }
+    if (cacheService) {
+        cacheService.flush();
+    }
     if (tray) {
         tray.destroy();
         tray = null;
@@ -1452,62 +1765,12 @@ export function queueToastNotification(message: string) {
 
 function setupTranslationHandlers() {
     ipcMain.handle('get-translations', () => {
-        return {
-            client: translationService.translate('client'),
-            darkMode: translationService.translate('darkMode'),
-            adBlocker: translationService.translate('adBlocker'),
-            enableAdBlocker: translationService.translate('enableAdBlocker'),
-            changesAppRestart: translationService.translate('changesAppRestart'),
-            proxy: translationService.translate('proxy'),
-            proxyHost: translationService.translate('proxyHost'),
-            proxyPort: translationService.translate('proxyPort'),
-            enableProxy: translationService.translate('enableProxy'),
-            enableLastFm: translationService.translate('enableLastFm'),
-            lastfm: translationService.translate('lastfm'),
-            lastFmApiKey: translationService.translate('lastFmApiKey'),
-            lastFmSecret: translationService.translate('lastFmApiSecret'),
-            createApiKeyLastFm: translationService.translate('createApiKeyLastFm'),
-            noCallbackUrl: translationService.translate('noCallbackUrl'),
-            webhooks: translationService.translate('webhooks'),
-            discord: translationService.translate('discord'),
-            enableWebhooks: translationService.translate('enableWebhooks'),
-            webhookUrl: translationService.translate('webhookUrl'),
-            webhookTrigger: translationService.translate('webhookTrigger'),
-            webhookDescription: translationService.translate('webhookDescription'),
-            showWebhookExample: translationService.translate('showWebhookExample'),
-            enableRichPresence: translationService.translate('enableRichPresence'),
-            displayWhenPaused: translationService.translate('displayWhenPaused'),
-            displaySmallIcon: translationService.translate('displaySmallIcon'),
-            displayButtons: translationService.translate('displayButtons'),
-            useArtistInStatusLine: translationService.translate('useArtistInStatusLine'),
-            enableRichPresencePreview: translationService.translate('enableRichPresencePreview'),
-            richPresencePreview: translationService.translate('richPresencePreview'),
-            richPresencePreviewDescription: translationService.translate('richPresencePreviewDescription'),
-            applyChanges: translationService.translate('applyChanges'),
-            minimizeToTray: translationService.translate('minimizeToTray'),
-            enableNavigationControls: translationService.translate('enableNavigationControls'),
-            enableTrackParser: translationService.translate('enableTrackParser'),
-            trackParserDescription: translationService.translate('trackParserDescription'),
-            enableAutoUpdater: translationService.translate('enableAutoUpdater'),
-            customThemes: translationService.translate('customThemes'),
-            selectCustomTheme: translationService.translate('selectCustomTheme'),
-            noTheme: translationService.translate('noTheme'),
-            openThemesFolder: translationService.translate('openThemesFolder'),
-            refreshThemes: translationService.translate('refreshThemes'),
-            customThemeDescription: translationService.translate('customThemeDescription'),
-            plugins: translationService.translate('plugins'),
-            openPluginsFolder: translationService.translate('openPluginsFolder'),
-            refreshPlugins: translationService.translate('refreshPlugins'),
-            pluginsDescription: translationService.translate('pluginsDescription'),
-            noPluginsFound: translationService.translate('noPluginsFound'),
-            pressF1ToOpenSettings: translationService.translate('pressF1ToOpenSettings'),
-            closeSettings: translationService.translate('closeSettings'),
-            noActivityToShow: translationService.translate('noActivityToShow'),
-            richPresencePreviewTitle: translationService.translate('richPresencePreviewTitle'),
-            hidePromotions: translationService.translate('hidePromotions'),
-            hideEventsNearYou: translationService.translate('hideEventsNearYou'),
-            hideArtistUpsells: translationService.translate('hideArtistUpsells'),
-        };
+        // every key that exists in en.json, translated into the current language
+        const out: Record<string, string> = {};
+        for (const key of Object.keys(enTranslations)) {
+            out[key] = translationService.translate(key as any);
+        }
+        return out;
     });
 }
 
@@ -1532,6 +1795,8 @@ function setupAudioHandler() {
         }
 
         lastTrackInfo = result;
+
+        cacheService?.noteTrackInfo(result);
 
         if (pluginService) {
             pluginService.notifyTrackChange(result as unknown as Record<string, unknown>);

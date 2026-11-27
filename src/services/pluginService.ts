@@ -1,5 +1,5 @@
-import { app, ipcMain, type BrowserView } from 'electron';
-import { readFileSync, existsSync, readdirSync, statSync, watch, mkdirSync } from 'fs';
+import { app, ipcMain, Notification, shell, type BrowserView } from 'electron';
+import { readFileSync, writeFileSync, existsSync, readdirSync, statSync, watch, mkdirSync } from 'fs';
 import path, { join, basename, extname } from 'path';
 import type ElectronStore from 'electron-store';
 import { EventEmitter } from 'events';
@@ -34,6 +34,7 @@ export class PluginService {
     private emitter = new EventEmitter();
     private stopWatching?: () => void;
     private contentView: BrowserView | null = null;
+    private lastTrack: Record<string, unknown> | null = null;
 
     constructor(store: ElectronStore) {
         this.store = store;
@@ -51,8 +52,32 @@ export class PluginService {
             if (!existsSync(this.pluginsPath)) {
                 mkdirSync(this.pluginsPath, { recursive: true });
             }
+            this.seedBundledPlugins();
         } catch (error) {
             console.error('Failed to create plugins directory:', error);
+        }
+    }
+
+    /** Copies bundled example plugins into the user plugins folder on first run. */
+    private seedBundledPlugins(): void {
+        try {
+            const bundledDir = app.isPackaged
+                ? join(process.resourcesPath, 'assets', 'plugins')
+                : join(app.getAppPath(), 'assets', 'plugins');
+            if (!existsSync(bundledDir)) return;
+            const existing = readdirSync(this.pluginsPath).filter((f) => extname(f).toLowerCase() === '.js');
+            if (existing.length > 0) return;
+            for (const file of readdirSync(bundledDir)) {
+                if (extname(file).toLowerCase() !== '.js') continue;
+                try {
+                    writeFileSync(join(this.pluginsPath, file), readFileSync(join(bundledDir, file), 'utf-8'));
+                    console.log(`Seeded bundled plugin: ${file}`);
+                } catch {
+                    // ignore single plugin copy failure
+                }
+            }
+        } catch (error) {
+            console.error('Failed to seed bundled plugins:', error);
         }
     }
 
@@ -144,6 +169,23 @@ export class PluginService {
                 clearTimeout,
                 setInterval,
                 clearInterval,
+                // real capabilities for plugin authors
+                notify: (title: unknown, body: unknown) => {
+                    try {
+                        new Notification({
+                            title: String(title ?? 'SoundCloud').slice(0, 80),
+                            body: String(body ?? '').slice(0, 250),
+                            silent: true,
+                        }).show();
+                    } catch (error) {
+                        console.error(`[plugin:${id}] notify failed:`, error);
+                    }
+                },
+                getTrackInfo: () => this.lastTrack,
+                openExternal: (url: unknown) => {
+                    const value = String(url ?? '');
+                    if (/^https:\/\//i.test(value)) shell.openExternal(value);
+                },
             };
 
             const context = createContext(sandbox);
@@ -293,6 +335,7 @@ export class PluginService {
     }
 
     public notifyTrackChange(track: Record<string, unknown>): void {
+        this.lastTrack = { ...track };
         for (const [id, runtime] of this.runtimes) {
             try {
                 runtime.exports.onTrackChange?.({ ...track });

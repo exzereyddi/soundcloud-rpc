@@ -1,108 +1,95 @@
-<div align="center">
+# 🎵 soundcloud-rpc (modded)
 
-<picture>
-      <img src="assets/icons/soundcloud.png" width="200" />
-</picture>
+![Made with Electron](https://img.shields.io/badge/Made%20with-Electron-47848f?style=flat-square&logo=electron)
+![Platform](https://img.shields.io/badge/Platform-Windows-0078d7?style=flat-square&logo=windows)
+![License](https://img.shields.io/badge/License-MIT-green?style=flat-square)
+![Status](https://img.shields.io/badge/Status-Working-brightgreen?style=flat-square)
 
-# soundcloud-rpc
+Форк [richardhbtz/soundcloud-rpc](https://github.com/richardhbtz/soundcloud-rpc) с кучей модов: портативность, жёсткий кеш аудио/обложек/списков, возврат позиции скролла, LAN-API, экспорт сессии, русский интерфейс и починенный Discord RPC.
 
-A **SoundCloud** Client with **Discord Rich Presence**, **Dark Mode**, **Last.fm** and **AdBlock** support
+## 📑 Меню
 
-Works on **Linux** (AppImage/deb), **Windows** and **macOS**
+- [🤔 О чём тут](#-о-чём-тут)
+- [⚡️ Что умеет](#-что-умеет)
+- [🚀 Как собрать](#-как-собрать)
+- [🎮 Как юзать](#-как-юзать)
+- [🔌 Плагины](#-плагины)
+- [🧩 Что можно докрутить](#-что-можно-докрутить)
+- [⚠️ Дисклеймер](#-дисклеймер)
+- [📸 Скриншоты](#-скриншоты)
 
-</div>
+## 🤔 О чём тут
 
-## ⚡️ Quick start
-
-For the latest version of soundcloud-rpc, download the installer or executable file from the
-[latest release](https://github.com/richardhbtz/soundcloud-rpc/releases) page.
+Оригинальный soundcloud-rpc — просто обёртка soundcloud.com с Discord Rich Presence. Этот форк превращает её в **настоящий портабл-клиент**: всё хозяйство лежит рядом с exe в папке `Data\`, треки и обложки кешируются на диск и при повторном прослушивании играют **без сети**, списки помнят, докуда ты долистал, и в Дискорде наконец нормально показывается текущий трек с кнопкой.
 
 > [!NOTE]
->
-> ### macOS Users
->
-> If you encounter a "Damaged App" popup after installation, run the following command in the terminal to resolve the
-> issue:
->
-> ```
-> xattr -dr com.apple.quarantine /Applications/soundcloud.app
-> ```
->
-> After running this command, the app should launch without any problem.
+> **Про язык**: переключатель в настройках меняет язык **интерфейса приложения** (настройки, тосты, кнопки таскбара, описания). Сам сайт soundcloud.com берёт язык из настроек **твоего аккаунта SoundCloud** (серверная настройка) — программно его не переключить, это ограничение самого SC.
 
-## 🐧 Linux
+## ⚡️ Что умеет
 
-Grab the AppImage or deb from the [releases](https://github.com/richardhbtz/soundcloud-rpc/releases) page.
+| | |
+|---|---|
+| 📦 **Портабл** | Один exe, все данные в `Data\` рядом с ним (настройки, куки, кеш, позиции). AppData не трогается |
+| 🚀 **Быстрый старт** | `SoundCloudFast\` — распакованная версия без самораспаковки при каждом запуске |
+| 💾 **Кеш аудио** | HLS (плейлист + сегменты) и progressive MP3 — при первом прослушивании сохраняются на диск, повторно играют с диска |
+| 🖼️ **Кеш обложек** | Все artworks/avatars — с диска после первого показа |
+| 📃 **Пресейв списков** | JSON-страницы лайков/ленты кешируются; первая страница всегда свежая — новые лайки не пропадают |
+| 📍 **Возврат позиции** | Помнит, докуда долистал в каждом списке; при заходе мгновенно варпается туда (можно выключать по страницам) |
+| 📴 **Офлайн** | Тёмная офлайн-страница со встроенным плеером кеша вместо белой заглушки Chromium |
+| 🌐 **LAN-API** | HTTP-сервер в локалке: `IP:7345` — виджет «что играет» + статы кеша для любого в сети |
+| 🔑 **Экспорт сессии** | Куки аккаунта в файл ↔ обратно — перенос на другой комп без логина |
+| 🎨 **Темы** | 3 вшитые + кидай свои .css в `Data\themes` — подхватываются автоматом из папки |
+| 🗣️ **Языки** | English / Русский / Español / Português — переключение вручную в настройках |
+| 🎮 **Discord RPC** | Починенный детектор play/pause, троттлинг пакетов (без «15 секунд» лагов), кнопка «Слушать на SoundCloud» |
 
-```
-chmod +x soundcloud-*-linux.AppImage
-./soundcloud-*-linux.AppImage
-```
+## 🚀 Как собрать
 
-The AppImage writes its own .desktop file + icon on first run, so the proper icon shows up in the taskbar/launcher from
-the second launch on (wayland compositors can't know the icon before that). Widevine (GO+ playback) works. Auto updates
-only work with the AppImage. Tray works out of the box on kde, gnome needs a systray extension.
-
-Or build it yourself:
-
-```
+```bash
+git clone https://github.com/exzereyddi/soundcloud-rpc
+cd soundcloud-rpc
 npm install
-npm run build-linux-appimage   # or build-linux-deb
+npm run build-win-ptb    # портативный .exe → build\soundcloud-0.3.0-portable-win.exe
 ```
 
-## ⚙️‍ Building
+> [!IMPORTANT]
+> Node 18+ (проверено на 22). Electron качается с зеркала castlabs (Widevine-сборка).
 
-Before installing and running this app, you must have [Node.js](https://nodejs.org/) installed on your machine.
+## 🎮 Как юзать
 
-1. Clone this repository to your local machine
-2. Run `npm install` to install the required dependencies.
-3. Run `npm build` to build the application.
+1. Кинь `soundcloud-0.3.0-portable-win.exe` в любую папку (или на флешку)
+2. Запусти — рядом появится `Data\` (настройки, куки, кеш — всё там)
+3. Для мгновенного старта вместо portable-экзешника запускай распакованную папку
+4. F1 — настройки (темы, LAN-API, экспорт сессии, язык, scroll resume)
+5. Слушай — треки сами ложатся в `Data\cache\`, повторные запуски без сети
 
-## 📖 Usage
+## 🔌 Плагины
 
-Press `F1` to open the application menu, which provides access to various settings and features.
+JS-файлы из `Data\plugins`. Формат: `module.exports = { onEnable, onDisable, onTrackChange, onThemeChange, contentScript }`.
 
-### Keyboard Shortcuts
+Песочница плагинов получила настоящий API:
 
-**Quick Reference:**
+| API | Что делает |
+|---|---|
+| `notify(title, body)` | Системное уведомление Windows |
+| `getTrackInfo()` | Текущий трек (title/author/url/playing) |
+| `openExternal(url)` | Открыть https-ссылку в браузере |
+| `contentScript()` | JS, инжектится в страницу SC (как userscript) |
 
-- **F1** - Open Settings
-- **Ctrl/Cmd + R** - Refresh the current page
-- **Ctrl/Cmd + B** - Go back to the previous page
-- **Ctrl/Cmd + F** - Go forward to the next page
-- **Ctrl/Cmd + =** - Zoom in
-- **Ctrl/Cmd + -** - Zoom out
-- **Ctrl/Cmd + 0** - Reset zoom
+Вшитые примеры: **Track Toast** (уведомление при смене трека) и **Copy Track URL** (Ctrl+Shift+C — ссылка текущего трека в буфер). Свой .js кидаешь в папку — появляется в списке.
 
-## 🖼️ Preview
+## 🧩 Что можно докрутить
 
-<div align="center">
-<picture>
-      <img src="assets/preview/soundcloud-preview-dark.png" />
-</picture>
+- 🎨 **Докачка из кеша** — кнопка «сохранить mp3 из кеша в Downloads»
+- 📊 **Плеер из кеша в онлайне** — очередь «уже скачанного» рядом с лайками
+- 🏷️ **Метка «уже слушал»** в ленте на основе `played.json`
+- 📦 **Авто-бэкап** `Data\` по расписанию
 
-<picture>
-      <img src="assets/preview/soundcloud-preview-light.png" />
-</picture>
-</div>
+## ⚠️ Дисклеймер
 
-## 🛠️ Built With
+Только для личного использования. Кеш работает с обычными треками; GO+ / Widevine DRM не кешируются (шифруются на лету). Кнопку в собственном Discord-статусе не видно никому — проверять у друга или со второго акка.
 
-- [@xhayper/discord-rpc](https://www.npmjs.com/package/@xhayper/discord-rpc) - Discord Rich Presence integration
-- [Electron](https://www.electronjs.org/) - Framework for building cross-platform desktop applications
-- [electron-builder](https://www.electron.build/) - Tool for packaging and distributing Electron applications
-- [@ghostery/adblocker-electron](https://www.npmjs.com/package/@ghostery/adblocker-electron) - Ad blocking functionality
-- [electron-store](https://www.npmjs.com/package/electron-store) - Data persistence
-- [electron-updater](https://www.npmjs.com/package/electron-updater) - Auto-update functionality
+Автор: **exzereyddi**
 
-## 🤝 Contributing
+## 📸 Скриншоты
 
-Contributions to this project are welcome. If you find a bug or would like to suggest a new feature, please open an
-issue on this repository.
-
-## 📜 License
-
-This project is licensed under the MIT License. See the [LICENSE](./LICENSE) file for details.
-
-[repo_logo_img]: https://github.com/create-go-app/cli/assets/11155743/95024afc-5e3b-4d6f-8c9c-5daaa51d080d
-[repo_url]: https://github.com/richardhbtz/soundcloud-rpc
+![Discord RPC с кнопкой](assets/screenshots/rpc.png)

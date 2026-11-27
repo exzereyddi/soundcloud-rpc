@@ -8,6 +8,9 @@ const SEND_CHANNELS = new Set([
     'switch-account',
     'add-account',
     'logout-account',
+    'export-session',
+    'import-session',
+    'open-data-folder',
 ]);
 
 const INVOKE_CHANNELS = new Set([

@@ -8,4 +8,10 @@ contextBridge.exposeInMainWorld('soundcloudAPI', {
             reason,
         });
     },
+    sendScrollState: (key: string, href: string) => {
+        ipcRenderer.send('soundcloud:scroll-state', {
+            key,
+            href,
+        });
+    },
 });

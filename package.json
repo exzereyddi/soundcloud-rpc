@@ -1,6 +1,6 @@
 {
     "name": "soundcloud-rpc",
-    "version": "0.2.0",
+    "version": "0.3.0",
     "description": "🎵 A SoundCloud Client with Discord Rich Presence, Dark Mode, Last.fm and AdBlock support",
     "author": {
         "name": "Richard Habitzreuter",
@@ -36,6 +36,14 @@
             {
                 "from": "assets/icons",
                 "to": "assets/icons"
+            },
+            {
+                "from": "assets/themes",
+                "to": "assets/themes"
+            },
+            {
+                "from": "assets/plugins",
+                "to": "assets/plugins"
             }
         ],
         "files": [
@@ -45,6 +53,9 @@
         "directories": {
             "buildResources": "build-resources",
             "output": "build"
+        },
+        "portable": {
+            "artifactName": "soundcloud-${version}-portable-win.${ext}"
         },
         "electronDownload": {
             "mirror": "https://github.com/castlabs/electron-releases/releases/download/v"

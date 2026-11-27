@@ -107,6 +107,11 @@ export class SettingsManager {
     private getHtml(): string {
         const theme = this.store.get('theme', 'dark');
         return `
+        <!DOCTYPE html>
+        <html>
+        <head>
+            <meta charset="utf-8">
+        </head>
         <style>
             @font-face {
                 font-family: 'SC-Font';
@@ -345,6 +350,33 @@ export class SettingsManager {
                 display: flex;
                 align-items: center;
                 gap: 8px;
+            }
+            input[type='range'] {
+                -webkit-appearance: none;
+                appearance: none;
+                height: 4px;
+                border: none;
+                border-radius: 2px;
+                outline: none;
+                cursor: pointer;
+                background: var(--accent-muted);
+                opacity: 0.55;
+            }
+            input[type='range']::-webkit-slider-thumb {
+                -webkit-appearance: none;
+                appearance: none;
+                width: 14px;
+                height: 14px;
+                border-radius: 50%;
+                background: var(--accent);
+                cursor: pointer;
+                border: none;
+            }
+            input[type='range']:focus {
+                opacity: 0.8;
+            }
+            input[type='range']:focus::-webkit-slider-thumb {
+                box-shadow: 0 0 0 3px rgba(var(--accent-rgb, 255 255 255), 0.25);
             }
             .input-with-unit .textInput {
                 width: 80px;
@@ -831,6 +863,30 @@ export class SettingsManager {
                         <span class="slider"></span>
                     </label>
                 </div>
+                <div class="description" data-i18n="darkModeDescription">${this.translationService.translate('darkModeDescription')}</div>
+                <div class="setting-item">
+                    <span data-i18n="languageLabel">${this.translationService.translate('languageLabel')}</span>
+                    <select id="appLanguage" class="theme-selector" style="min-width: 140px;">
+                        <option value="en" ${this.store.get('appLanguage', 'en') === 'en' ? 'selected' : ''}>English</option>
+                        <option value="ru" ${this.store.get('appLanguage', 'en') === 'ru' ? 'selected' : ''}>Русский</option>
+                        <option value="es" ${this.store.get('appLanguage', 'en') === 'es' ? 'selected' : ''}>Español</option>
+                        <option value="pt-BR" ${this.store.get('appLanguage', 'en') === 'pt-BR' ? 'selected' : ''}>Português</option>
+                    </select>
+                </div>
+                <div class="description" data-i18n="languageDescription">${this.translationService.translate('languageDescription')}</div>
+                <div class="setting-item">
+                    <span data-i18n="scrollResume">${this.translationService.translate('scrollResume')}</span>
+                    <label class="toggle">
+                        <input type="checkbox" id="scrollResumeEnabled" ${this.store.get('scrollResumeEnabled', true) ? 'checked' : ''}>
+                        <span class="slider"></span>
+                    </label>
+                </div>
+                <div class="description" data-i18n="scrollResumeDescription">${this.translationService.translate('scrollResumeDescription')}</div>
+                <div class="setting-item">
+                    <span data-i18n="scrollResumeExclude">${this.translationService.translate('scrollResumeExclude')}</span>
+                    <input type="text" class="textInput" id="scrollResumeExclude" value="${this.store.get('scrollResumeExclude', '')}" style="width: 220px">
+                </div>
+                <div class="description" data-i18n="scrollResumeExcludeDescription">${this.translationService.translate('scrollResumeExcludeDescription')}</div>
                 <div class="setting-item">
                     <span data-i18n="minimizeToTray">${this.translationService.translate('minimizeToTray')}</span>
                     <label class="toggle">
@@ -838,6 +894,7 @@ export class SettingsManager {
                         <span class="slider"></span>
                     </label>
                 </div>
+                <div class="description" data-i18n="minimizeToTrayDescription">${this.translationService.translate('minimizeToTrayDescription')}</div>
                 <div class="setting-item">
                     <span data-i18n="enableNavigationControls">${this.translationService.translate('enableNavigationControls')}</span>
                     <label class="toggle">
@@ -845,6 +902,7 @@ export class SettingsManager {
                         <span class="slider"></span>
                     </label>
                 </div>
+                <div class="description" data-i18n="navigationControlsDescription">${this.translationService.translate('navigationControlsDescription')}</div>
                 <div class="setting-item">
                     <span data-i18n="uiScale">${this.translationService.translate('uiScale')}</span>
                     <div class="input-with-unit">
@@ -870,6 +928,37 @@ export class SettingsManager {
                     </label>
                 </div>
                 <div class="description" data-i18n="trackParserDescription">${this.translationService.translate('trackParserDescription')}</div>
+                <div class="description" data-i18n="autoUpdaterDescription">${this.translationService.translate('autoUpdaterDescription')}</div>
+            </div>
+
+            <div class="setting-group">
+                <h2>
+                    Session &amp; Network
+                    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24">
+                        <path d="M12 2C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2zm-1 17.93c-3.95-.49-7-3.85-7-7.93 0-.62.08-1.21.21-1.79L9 15v1c0 1.1.9 2 2 2v1.93zm6.9-2.54c-.26-.81-1-1.39-1.9-1.39h-1v-3c0-.55-.45-1-1-1H8v-2h2c.55 0 1-.45 1-1V7h2c1.1 0 2-.9 2-2v-.41c2.93 1.19 5 4.06 5 7.41 0 2.08-.8 3.97-2.1 5.39z"/>
+                    </svg>
+                </h2>
+                <div class="setting-item">
+                    <span data-i18n="exportSession">${this.translationService.translate('exportSession')}</span>
+                    <div>
+                        <button class="button" id="exportSessionBtn" data-i18n="exportSession">${this.translationService.translate('exportSession')}</button>
+                        <button class="button" id="importSessionBtn" data-i18n="importSession">${this.translationService.translate('importSession')}</button>
+                        <button class="button" id="openDataFolderBtn" data-i18n="openDataFolder">${this.translationService.translate('openDataFolder')}</button>
+                    </div>
+                </div>
+                <div class="description" data-i18n="sessionDescription">${this.translationService.translate('sessionDescription')}</div>
+                <div class="setting-item">
+                    <span data-i18n="lanApi">${this.translationService.translate('lanApi')}</span>
+                    <label class="toggle">
+                        <input type="checkbox" id="lanApiEnabled" ${this.store.get('lanApiEnabled', false) ? 'checked' : ''}>
+                        <span class="slider"></span>
+                    </label>
+                </div>
+                <div class="setting-item">
+                    <span data-i18n="lanApiPort">${this.translationService.translate('lanApiPort')}</span>
+                    <input type="text" class="textInput" id="lanApiPort" value="${this.store.get('lanApiPort', '7345')}" style="width: 90px">
+                </div>
+                <div class="description" data-i18n="lanApiDescription">${this.translationService.translate('lanApiDescription')}</div>
             </div>
 
             <div class="setting-group">
@@ -886,6 +975,7 @@ export class SettingsManager {
                         <span class="slider"></span>
                     </label>
                 </div>
+                <div class="description" data-i18n="hidePromotionsDescription">${this.translationService.translate('hidePromotionsDescription')}</div>
                 <div class="setting-item">
                     <span data-i18n="hideEventsNearYou">${this.translationService.translate('hideEventsNearYou')}</span>
                     <label class="toggle">
@@ -893,6 +983,7 @@ export class SettingsManager {
                         <span class="slider"></span>
                     </label>
                 </div>
+                <div class="description" data-i18n="hideEventsNearYouDescription">${this.translationService.translate('hideEventsNearYouDescription')}</div>
                 <div class="setting-item">
                     <span data-i18n="hideArtistUpsells">${this.translationService.translate('hideArtistUpsells')}</span>
                     <label class="toggle">
@@ -900,6 +991,7 @@ export class SettingsManager {
                         <span class="slider"></span>
                     </label>
                 </div>
+                <div class="description" data-i18n="hideArtistUpsellsDescription">${this.translationService.translate('hideArtistUpsellsDescription')}</div>
             </div>
 			
 			<div class="setting-group">
@@ -935,6 +1027,7 @@ export class SettingsManager {
                         <span class="slider"></span>
                     </label>
                 </div>
+                <div class="description" data-i18n="adBlockerDescription">${this.translationService.translate('adBlockerDescription')}</div>
                 <div class="description" data-i18n="changesAppRestart">${this.translationService.translate('changesAppRestart')}</div>
             </div>
 
@@ -957,6 +1050,7 @@ export class SettingsManager {
                         this.store.get('proxyPort') || ''
                     }">
                 </div>
+                <div class="description" data-i18n="proxyDescription">${this.translationService.translate('proxyDescription')}</div>
             </div>
 
             <div class="setting-group">
@@ -983,6 +1077,7 @@ export class SettingsManager {
                         this.store.get('lastFmSecret') || ''
                     }">
                 </div>
+                <div class="description" data-i18n="lastFmDescription">${this.translationService.translate('lastFmDescription')}</div>
                 <div class="description">
                     <a href="#" id="createLastFmApiKey" class="link" data-i18n="createApiKeyLastFm">${this.translationService.translate('createApiKeyLastFm')}</a>
                     - <span data-i18n="noCallbackUrl">${this.translationService.translate('noCallbackUrl')}</span>
@@ -1060,6 +1155,7 @@ export class SettingsManager {
                         <span class="slider"></span>
                     </label>
                 </div>
+                <div class="description" data-i18n="enableRichPresenceDescription">${this.translationService.translate('enableRichPresenceDescription')}</div>
                 <div class="setting-item">
                     <span data-i18n="displayWhenPaused">${this.translationService.translate('displayWhenPaused')}</span>
                     <label class="toggle">
@@ -1069,6 +1165,7 @@ export class SettingsManager {
                         <span class="slider"></span>
                     </label>
                 </div>
+                <div class="description" data-i18n="displayWhenPausedDescription">${this.translationService.translate('displayWhenPausedDescription')}</div>
                 <div class="setting-item">
                     <span data-i18n="displaySmallIcon">${this.translationService.translate('displaySmallIcon')}</span>
                     <label class="toggle">
@@ -1078,6 +1175,7 @@ export class SettingsManager {
                         <span class="slider"></span>
                     </label>
                 </div>
+                <div class="description" data-i18n="displaySmallIconDescription">${this.translationService.translate('displaySmallIconDescription')}</div>
                 <div class="setting-item">
                     <span data-i18n="displayButtons">${this.translationService.translate('displayButtons')}</span>
                     <label class="toggle">
@@ -1085,6 +1183,7 @@ export class SettingsManager {
                         <span class="slider"></span>
                     </label>
                 </div>
+                <div class="description" data-i18n="displayButtonsDescription">${this.translationService.translate('displayButtonsDescription')}</div>
                 <div class="setting-item">
                     <span data-i18n="useArtistInStatusLine">${this.translationService.translate('useArtistInStatusLine')}</span>
                     <label class="toggle">
@@ -1094,6 +1193,7 @@ export class SettingsManager {
                         <span class="slider"></span>
                     </label>
                 </div>
+                <div class="description" data-i18n="useArtistInStatusLineDescription">${this.translationService.translate('useArtistInStatusLineDescription')}</div>
                 <div class="setting-item">
                     <span data-i18n="enableRichPresencePreview">${this.translationService.translate('enableRichPresencePreview')}</span>
                     <label class="toggle">
@@ -1215,12 +1315,12 @@ export class SettingsManager {
                         selector.removeChild(selector.lastChild);
                     }
                     
-                    themes.forEach(theme => {
-                        const option = document.createElement('option');
-                        option.value = theme.name;
-                        option.textContent = theme.name;
-                        selector.appendChild(option);
-                    });
+themes.forEach(theme => {
+const option = document.createElement('option');
+option.value = theme.name;
+option.textContent = theme.displayName || (theme.metadata && theme.metadata.name) || theme.name;
+selector.appendChild(option);
+});
                     
                     selector.value = currentTheme || 'none';
                 } catch (error) {
@@ -1435,6 +1535,30 @@ export class SettingsManager {
 
             document.getElementById('proxyPort')?.addEventListener('change', (e) => {
                 ipcRenderer.send('setting-changed', { key: 'proxyPort', value: e.target.value });
+            });
+            document.getElementById('exportSessionBtn')?.addEventListener('click', () => {
+                ipcRenderer.send('export-session');
+            });
+            document.getElementById('importSessionBtn')?.addEventListener('click', () => {
+                ipcRenderer.send('import-session');
+            });
+            document.getElementById('openDataFolderBtn')?.addEventListener('click', () => {
+                ipcRenderer.send('open-data-folder');
+            });
+            document.getElementById('lanApiEnabled')?.addEventListener('change', (e) => {
+                ipcRenderer.send('setting-changed', { key: 'lanApiEnabled', value: e.target.checked });
+            });
+            document.getElementById('lanApiPort')?.addEventListener('change', (e) => {
+                ipcRenderer.send('setting-changed', { key: 'lanApiPort', value: e.target.value });
+            });
+            document.getElementById('appLanguage')?.addEventListener('change', (e) => {
+                ipcRenderer.send('setting-changed', { key: 'appLanguage', value: e.target.value });
+            });
+            document.getElementById('scrollResumeEnabled')?.addEventListener('change', (e) => {
+                ipcRenderer.send('setting-changed', { key: 'scrollResumeEnabled', value: e.target.checked });
+            });
+            document.getElementById('scrollResumeExclude')?.addEventListener('change', (e) => {
+                ipcRenderer.send('setting-changed', { key: 'scrollResumeExclude', value: e.target.value });
             });
 
             document.getElementById('lastFmEnabled')?.addEventListener('change', (e) => {
