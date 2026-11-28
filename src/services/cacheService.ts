@@ -126,6 +126,7 @@ export class CacheService {
             this.loadAudioIndex();
             this.loadApiIndex();
             this.loadHlsIndex();
+            this.repairBrokenHlsCaches();
             this.loadPlayed();
             this.writeStats();
             this.statsTimer = setInterval(() => {
@@ -174,6 +175,26 @@ export class CacheService {
         } catch (error) {
             console.error('[cache] failed to save hls index:', error);
         }
+    }
+
+    /** Old cached playlists kept original signed URLs inside #EXT-X-MAP -> unplayable. Drop them. */
+    private repairBrokenHlsCaches(): void {
+        let changed = false;
+        for (const [urn] of [...this.hlsIndex]) {
+            const folder = 'h_' + urn.replace(/[^A-Za-z0-9._\-]/g, '_');
+            const playlistPath = path.join(this.hlsDir, folder, 'playlist.m3u8');
+            try {
+                if (fs.existsSync(playlistPath) && fs.readFileSync(playlistPath, 'utf-8').includes('playback.media-streaming')) {
+                    fs.rmSync(path.join(this.hlsDir, folder), { recursive: true, force: true });
+                    this.hlsIndex.delete(urn);
+                    changed = true;
+                    console.log(`[cache] dropped broken hls cache: ${urn}`);
+                }
+            } catch {
+                // leave entry alone if unreadable
+            }
+        }
+        if (changed) this.saveHlsIndex();
     }
 
     private logError(message: string) {
@@ -516,6 +537,22 @@ export class CacheService {
                 let segmentIndex = 0;
                 for (const rawLine of lines) {
                     const line = rawLine.trim();
+                    // fMP4 init segment hides inside the EXT-X-MAP tag — download and rewrite it too,
+                    // otherwise the player fetches the original signed URL which expires -> endless buffering
+                    const mapMatch = rawLine.match(/#EXT-X-MAP:URI="([^"]+)"/);
+                    if (mapMatch) {
+                        const abs = new URL(mapMatch[1], info.url).toString();
+                        const initBuffer = await httpGetBuffer(abs);
+                        if (initBuffer.length < 100) throw new Error('init segment too small');
+                        fs.writeFileSync(path.join(tmpDir, 'init.mp4'), initBuffer);
+                        out.push(
+                            rawLine.replace(
+                                /URI="[^"]+"/,
+                                `URI="sc-cache://hls/${folder}/init.mp4"`,
+                            ),
+                        );
+                        continue;
+                    }
                     if (line.startsWith('#') || line === '') {
                         out.push(rawLine);
                         continue;
