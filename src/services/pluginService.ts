@@ -1,4 +1,5 @@
 import { app, ipcMain, Notification, shell, type BrowserView } from 'electron';
+import * as crypto from 'crypto';
 import { readFileSync, writeFileSync, existsSync, readdirSync, statSync, watch, mkdirSync } from 'fs';
 import path, { join, basename, extname } from 'path';
 import type ElectronStore from 'electron-store';
@@ -35,6 +36,7 @@ export class PluginService {
     private stopWatching?: () => void;
     private contentView: BrowserView | null = null;
     private lastTrack: Record<string, unknown> | null = null;
+    private notifyImageResolver?: (url: string) => Promise<Electron.NativeImage | null>;
 
     constructor(store: ElectronStore) {
         this.store = store;
@@ -58,6 +60,11 @@ export class PluginService {
         }
     }
 
+    /** Hashes of previously bundled plugin versions we are allowed to auto-upgrade. */
+    private static readonly KNOWN_OLD_PLUGIN_HASHES: Record<string, string[]> = {
+        'track-toast.js': ['A5319C7A194379612EFAEBD62CC2153508309E77B2CC7D8212F3AA3CF2819F4F'],
+    };
+
     /** Copies bundled example plugins into the user plugins folder on first run. */
     private seedBundledPlugins(): void {
         try {
@@ -66,7 +73,33 @@ export class PluginService {
                 : join(app.getAppPath(), 'assets', 'plugins');
             if (!existsSync(bundledDir)) return;
             const existing = readdirSync(this.pluginsPath).filter((f) => extname(f).toLowerCase() === '.js');
-            if (existing.length > 0) return;
+            if (existing.length > 0) {
+                // not a fresh folder anymore: only auto-upgrade bundled plugins the user never touched
+                for (const file of readdirSync(bundledDir)) {
+                    if (extname(file).toLowerCase() !== '.js') continue;
+                    const dest = join(this.pluginsPath, file);
+                    if (!existsSync(dest)) continue;
+                    try {
+                        const currentHash = crypto
+                            .createHash('sha256')
+                            .update(readFileSync(dest))
+                            .digest('hex')
+                            .toUpperCase();
+                        const newContent = readFileSync(join(bundledDir, file));
+                        const newHash = crypto.createHash('sha256').update(newContent).digest('hex').toUpperCase();
+                        if (
+                            PluginService.KNOWN_OLD_PLUGIN_HASHES[file]?.includes(currentHash) &&
+                            currentHash !== newHash
+                        ) {
+                            writeFileSync(dest, newContent);
+                            console.log(`Upgraded bundled plugin to the new version: ${file}`);
+                        }
+                    } catch {
+                        // ignore single plugin upgrade failure
+                    }
+                }
+                return;
+            }
             for (const file of readdirSync(bundledDir)) {
                 if (extname(file).toLowerCase() !== '.js') continue;
                 try {
@@ -170,11 +203,18 @@ export class PluginService {
                 setInterval,
                 clearInterval,
                 // real capabilities for plugin authors
-                notify: (title: unknown, body: unknown) => {
+                notify: async (title: unknown, body: unknown, imageUrl?: unknown) => {
                     try {
+                        let icon: Electron.NativeImage | undefined;
+                        const url = String(imageUrl ?? '').trim();
+                        if (url && this.notifyImageResolver) {
+                            const resolved = await this.notifyImageResolver(url).catch(() => null);
+                            if (resolved) icon = resolved;
+                        }
                         new Notification({
                             title: String(title ?? 'SoundCloud').slice(0, 80),
                             body: String(body ?? '').slice(0, 250),
+                            ...(icon ? { icon } : {}),
                             silent: true,
                         }).show();
                     } catch (error) {
@@ -274,6 +314,11 @@ export class PluginService {
 
     public setContentView(view: BrowserView): void {
         this.contentView = view;
+    }
+
+    /** main wires this to the artwork cache so notify() can show cover art */
+    public setNotifyImageResolver(resolver: (url: string) => Promise<Electron.NativeImage | null>): void {
+        this.notifyImageResolver = resolver;
     }
 
     public injectAllContentScripts(): void {

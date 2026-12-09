@@ -10,10 +10,10 @@ import {
     dialog,
     components,
     type IpcMainEvent,
+    type IpcMainInvokeEvent,
 } from 'electron';
 import { ElectronBlocker, fullLists } from '@ghostery/adblocker-electron';
-import { readFileSync, writeFileSync, existsSync, mkdirSync, copyFileSync } from 'fs';
-import fetch from 'cross-fetch';
+import { readFileSync, writeFileSync, appendFileSync, existsSync, mkdirSync, copyFileSync } from 'fs';
 import { setupDarwinMenu } from './macos/menu';
 import { NotificationManager } from './notifications/notificationManager';
 import { SettingsManager } from './settings/settingsManager';
@@ -29,7 +29,6 @@ import { PluginService } from './services/pluginService';
 import { audioMonitorScript } from './services/audioMonitorService';
 import { showHomepageConfirmDialog, updateDialogBounds } from './settings/confirmPopup';
 import { CacheService } from './services/cacheService';
-import { ScrollResumeService } from './services/scrollResumeService';
 import { LanServerService } from './services/lanServerService';
 import * as enTranslations from './i18n/en.json';
 import type { TrackInfo } from './types';
@@ -41,18 +40,40 @@ const Store = require('electron-store');
 const { autoUpdater } = require('electron-updater');
 const windowStateManager = require('electron-window-state');
 
+// Writing logs into a dead stdout pipe (e.g. the parent console closed) must
+// never crash the app with "EPIPE: broken pipe, write" dialogs.
+for (const stream of [process.stdout, process.stderr]) {
+    stream?.on('error', (err: NodeJS.ErrnoException) => {
+        if (err?.code && err.code !== 'EPIPE') throw err;
+    });
+}
+
+// Last-resort crash forensics: uncaught errors get written next to the user data.
+function logFatal(kind: string, err: unknown) {
+    try {
+        appendFileSync(
+            path.join(app.getPath('userData'), 'crash.log'),
+            `[${new Date().toISOString()}] ${kind}: ${String((err as Error)?.stack ?? err)}\n`,
+        );
+    } catch {}
+}
+process.on('uncaughtException', (err) => logFatal('uncaughtException', err));
+process.on('unhandledRejection', (reason) => logFatal('unhandledRejection', reason));
+
 // === Portable mode: keep every bit of app data next to the executable ===
 // 1) electron-builder's portable stub sets PORTABLE_EXECUTABLE_DIR
 // 2) an unpacked build can drop a "PORTABLE.DATA" marker next to the exe;
 //    the marker can contain a relative path to the Data folder (e.g. "..\Data")
-const isPortable = !!process.env.PORTABLE_EXECUTABLE_DIR || (() => {
-    try {
-        if (!app.isPackaged) return false;
-        return existsSync(path.join(path.dirname(app.getPath('exe')), 'PORTABLE.DATA'));
-    } catch {
-        return false;
-    }
-})();
+const isPortable =
+    !!process.env.PORTABLE_EXECUTABLE_DIR ||
+    (() => {
+        try {
+            if (!app.isPackaged) return false;
+            return existsSync(path.join(path.dirname(app.getPath('exe')), 'PORTABLE.DATA'));
+        } catch {
+            return false;
+        }
+    })();
 export const isPortableBuild = isPortable;
 if (isPortable) {
     let portableDataDir: string;
@@ -132,7 +153,6 @@ let presenceService: PresenceService;
 let lastFmService: LastFmService;
 let webhookService: WebhookService;
 let cacheService: CacheService;
-let scrollResumeService: ScrollResumeService;
 let lanServer: LanServerService;
 let translationService: TranslationService;
 let thumbarService: ThumbarService;
@@ -234,7 +254,15 @@ function setupUpdater() {
         queueToastNotification('Update Completed');
     });
 
-    autoUpdater.checkForUpdates();
+    // no error listener => EventEmitter would throw on the 'error' event
+    autoUpdater.on('error', (error: Error) => {
+        // --dir/dev builds have no app-update.yml: expected, don't spam the log
+        if (String(error?.message ?? '').includes('app-update.yml')) return;
+        console.warn('Auto-updater check failed (non-fatal):', error?.message ?? error);
+    });
+
+    // --dir/dev builds have no app-update.yml: the check rejects, swallow it quietly
+    Promise.resolve(autoUpdater.checkForUpdates()).catch(() => undefined);
 }
 
 // appimages don't install a desktop file, so wayland compositors can't match the window
@@ -312,10 +340,13 @@ function setupTray() {
     tray = new Tray(trayIcon);
     tray.setToolTip('SoundCloud RPC');
 
+    const t = (key: 'trayOpen' | 'traySettings' | 'trayQuit', fallback: string) =>
+        translationService ? translationService.translate(key) : fallback;
+
     // create tray menu
     const contextMenu = Menu.buildFromTemplate([
         {
-            label: 'SoundCloud',
+            label: t('trayOpen', 'Open SoundCloud'),
             click: () => {
                 if (mainWindow) {
                     if (!mainWindow.isVisible()) mainWindow.show();
@@ -325,7 +356,7 @@ function setupTray() {
             },
         },
         {
-            label: 'Settings',
+            label: t('traySettings', 'Settings'),
             click: () => {
                 if (settingsManager) {
                     settingsManager.toggle();
@@ -334,7 +365,7 @@ function setupTray() {
         },
         { type: 'separator' },
         {
-            label: 'Quit',
+            label: t('trayQuit', 'Quit'),
             click: () => {
                 app.quit();
             },
@@ -373,6 +404,27 @@ async function getLanguage() {
         store.set('appLanguage', 'en');
     }
     translationService.setLanguage(String(store.get('appLanguage', 'en')) as any);
+}
+
+/**
+ * Applies the selected language to every piece of app chrome — not just the
+ * settings panel: header tooltips, tray menu, thumbar buttons, Discord idle
+ * status. The LAN widget and offline page translate themselves on render.
+ */
+function applyLanguageToUi(lang: string) {
+    translationService.setLanguage(lang as any);
+    settingsManager?.updateTranslations(translationService);
+    if (headerView && headerView.webContents) {
+        headerView.webContents.send('update-translations');
+    }
+    if (tray) {
+        setupTray();
+    }
+    if (thumbarService && contentView) {
+        thumbarService.updateThumbarButtons(mainWindow, lastTrackInfo.isPlaying, lastTrackInfo.isLiked, contentView);
+    }
+    // idle/current presence strings are rebuilt on the next push
+    presenceService?.updatePresence(lastTrackInfo as any);
 }
 
 // browser window config
@@ -416,6 +468,12 @@ function createBrowserWindow(windowState: any): BrowserWindow {
         ) {
             callback({ requestHeaders: details.requestHeaders });
             return;
+        }
+
+        // remember the API auth header for playlist export/import
+        const scAuth = details.requestHeaders['Authorization'] ?? details.requestHeaders['authorization'];
+        if (scAuth && details.url.startsWith('https://api-v2.soundcloud.com/')) {
+            cacheService?.noteAuthToken(scAuth);
         }
 
         const headers = {
@@ -617,7 +675,6 @@ async function init() {
 
     setupUpdater();
     installDesktopFile();
-    setupTray();
 
     if (process.platform === 'darwin') setupDarwinMenu();
     else Menu.setApplicationMenu(null);
@@ -699,14 +756,37 @@ async function init() {
     // Initialize services
     translationService = new TranslationService();
     translationService.setLanguage(String(store.get('appLanguage', 'en')) as any);
+    // tray is built only now: its labels come from the translation service
+    setupTray();
     themeService = new ThemeService(store);
     pluginService = new PluginService(store);
     pluginService.setContentView(contentView);
+    // notifications from plugins show the cached track artwork when we have it
+    pluginService.setNotifyImageResolver(async (rawUrl: string) => {
+        try {
+            const url = String(rawUrl ?? '');
+            if (!url || !cacheService) return null;
+            const variants = [
+                url.replace('50x50.', 't500x500.'),
+                url.replace('50x50.', '300x300.'),
+                url.replace('300x300.', 't500x500.'),
+                url,
+            ];
+            for (const variant of variants) {
+                const filePath = cacheService.getArtPath(variant);
+                if (filePath) return nativeImage.createFromPath(filePath);
+            }
+        } catch {}
+        return null;
+    });
     // hot reload custom theme CSS when files change
     themeService.onCustomThemeUpdated(() => {
         applyThemeToContent(isDarkTheme);
     });
     notificationManager = new NotificationManager(mainWindow);
+    // account handlers must exist BEFORE the settings panel's data-page finishes loading,
+    // otherwise its DOMContentLoaded invoke() hits "No handler registered"
+    registerAccountHandlers();
     settingsManager = new SettingsManager(mainWindow, store, translationService);
     proxyService = new ProxyService(mainWindow, store, queueToastNotification);
     presenceService = new PresenceService(store, translationService, (message) => {
@@ -722,28 +802,13 @@ async function init() {
     cacheService = new CacheService(store);
     cacheService.registerProtocol();
 
-    // Scroll position memory: records the first visible track per list URL
-    scrollResumeService = new ScrollResumeService();
-    ipcMain.on('soundcloud:scroll-state', (event, payload) => {
-        try {
-            if (event.sender !== contentView.webContents) return;
-            if (!payload || typeof payload !== 'object') return;
-            const key = String(payload.key ?? '');
-            const href = String(payload.href ?? '');
-            if (!/^\/[A-Za-z0-9_\-.\/?=&%]{0,200}$/.test(key)) return;
-            if (!/^\/[A-Za-z0-9_\-.\/]{1,200}$/.test(href)) return;
-            scrollResumeService.save(key, href);
-        } catch (error) {
-            console.error('[scroll] invalid scroll state:', error);
-        }
-    });
-
     // LAN API: what's playing + cache stats for anyone on the network
     lanServer = new LanServerService(
         store,
         () => lastTrackInfo,
         () => cacheService?.getStats() ?? null,
         (url) => cacheService?.getArtPath(url) ?? null,
+        (key: string) => translationService.translate(key as any),
     );
 
     // Export session cookies to a file (portable login transfer)
@@ -751,7 +816,7 @@ async function init() {
         try {
             const settingsView = settingsManager.getView();
             if (!settingsView || event.sender !== settingsView.webContents) return;
-            const result = await dialog.showSaveDialog(mainWindow, {
+            const result = await dialog.showSaveDialog({
                 defaultPath: 'soundcloud-session.json',
                 filters: [{ name: 'JSON', extensions: ['json'] }],
             });
@@ -775,7 +840,7 @@ async function init() {
         try {
             const settingsView = settingsManager.getView();
             if (!settingsView || event.sender !== settingsView.webContents) return;
-            const result = await dialog.showOpenDialog(mainWindow, {
+            const result = await dialog.showOpenDialog({
                 filters: [{ name: 'JSON', extensions: ['json'] }],
                 properties: ['openFile'],
             });
@@ -808,6 +873,112 @@ async function init() {
         } catch (error) {
             console.error('[session] import failed:', error);
         }
+    });
+
+    // Cache management for the settings panel
+    ipcMain.handle('get-cache-size', async (event) => {
+        const settingsView = settingsManager.getView();
+        if (!settingsView || event.sender !== settingsView.webContents) return 0;
+        return (await cacheService?.getCacheSizeBytes()) ?? 0;
+    });
+
+    ipcMain.handle('cache-clear-all', (event) => {
+        const settingsView = settingsManager.getView();
+        if (!settingsView || event.sender !== settingsView.webContents) return false;
+        cacheService?.clearAll();
+        return true;
+    });
+
+    ipcMain.handle('get-cache-contents', (event) => {
+        if (!isTrustedSettingsSender(event)) return null;
+        return cacheService?.getCacheContents() ?? null;
+    });
+
+    // Save the currently playing cached track into the Downloads folder
+    ipcMain.handle('sc-cache:save-current', async (event) => {
+        if (!cacheService || !contentView || event.sender !== contentView.webContents) return '';
+        try {
+            const urn = cacheService.getLastPlayedUrn();
+            if (!urn) return '';
+            // the background fetch on first plays may still be running — give it a moment
+            for (let i = 0; i < 40 && cacheService.isFetchPending(urn); i++) {
+                await new Promise((resolve) => setTimeout(resolve, 500));
+            }
+            const src = await cacheService.getPlayableFile(urn);
+            if (!src) return '';
+            const ext = path.extname(src) || '.mp3';
+            const rawName = `${lastTrackInfo.author} - ${lastTrackInfo.title}`.replace(/^[\s-]+$/, '');
+            const safeName = (rawName.replace(/[\\/:*?"<>|]/g, '_').slice(0, 80) || 'soundcloud-track') + ext;
+            const downloads = app.getPath('downloads');
+            let dest = path.join(downloads, safeName);
+            for (let n = 2; existsSync(dest); n++) {
+                dest = path.join(downloads, safeName.slice(0, -ext.length) + ` (${n})` + ext);
+            }
+            copyFileSync(src, dest);
+            shell.showItemInFolder(dest);
+            return dest;
+        } catch (error) {
+            console.error('[cache] save-current failed:', error);
+            return '';
+        }
+    });
+
+    // === Playlist export/import ===
+    // Uses the site's own oauth_token cookie + the client_id seen on api-v2 requests.
+    registerPlaylistHandlers();
+
+    // === Settings resets ===
+    const RESET_KEYS: Record<string, string[]> = {
+        rpc: [
+            'rpcHideTitles',
+            'rpcDetailsTemplate',
+            'rpcStateTemplate',
+            'rpcProgressType',
+            'rpcImageType',
+            'rpcIdleText',
+            'rpcCustomButtonLabel',
+            'rpcCustomButtonUrl',
+            'displayButtons',
+            'displaySCSmallIcon',
+            'displayWhenIdling',
+            'statusDisplayType',
+            'richPresencePreviewEnabled',
+        ],
+        cache: ['cacheAudioEnabled', 'cacheArtEnabled', 'playedMarkEnabled', 'cacheMaxMB', 'cacheApiTtl'],
+        scroll: ['scrollResumeEnabled', 'scrollResumeExclude'],
+    };
+    ipcMain.on('reset-settings-section', (event, section: string) => {
+        if (!isTrustedSettingsSender(event)) return;
+        const keys = RESET_KEYS[section];
+        if (!keys) return;
+        for (const key of keys) {
+            try {
+                store.delete(key);
+            } catch {}
+        }
+        if (section === 'rpc') {
+            presenceService.updateDisplaySettings(
+                store.get('displayWhenIdling', false) as boolean,
+                store.get('displaySCSmallIcon', false) as boolean,
+                store.get('displayButtons', false) as boolean,
+            );
+            presenceService.updatePresence(lastTrackInfo as any);
+        }
+        if (section === 'cache') {
+            cacheService?.enforceLimit();
+        }
+        settingsManager.reloadContent();
+    });
+
+    ipcMain.on('reset-all-settings', (event) => {
+        if (!isTrustedSettingsSender(event)) return;
+        try {
+            store.clear();
+        } catch (error) {
+            console.error('[reset] failed to clear settings:', error);
+        }
+        app.relaunch();
+        app.exit(0);
     });
 
     ipcMain.on('open-data-folder', (event) => {
@@ -903,6 +1074,11 @@ async function init() {
             callback({ requestHeaders: details.requestHeaders });
             return;
         }
+        // remember the API auth header for playlist export/import
+        const scAuth = details.requestHeaders['Authorization'] ?? details.requestHeaders['authorization'];
+        if (scAuth && details.url.startsWith('https://api-v2.soundcloud.com/')) {
+            cacheService?.noteAuthToken(scAuth);
+        }
         const headers = {
             ...details.requestHeaders,
             'Accept-Language': acceptLanguageHeader(),
@@ -940,46 +1116,8 @@ async function init() {
         updateNavigationState();
     });
 
-    let scrollRestoreTimer: ReturnType<typeof setTimeout> | null = null;
-    function isScrollResumeExcluded(key: string): boolean {
-        const raw = String(store.get('scrollResumeExclude', '') || '').toLowerCase();
-        if (!raw.trim()) return false;
-        const keyLow = key.toLowerCase();
-        return raw
-            .split(/[,\s]+/)
-            .map((s) => s.trim())
-            .filter(Boolean)
-            .some((entry) => keyLow === entry || keyLow.startsWith(entry + '/'));
-    }
-    function scheduleScrollRestore() {
-        if (!store.get('scrollResumeEnabled', true) || !scrollResumeService) return;
-        if (scrollRestoreTimer) clearTimeout(scrollRestoreTimer);
-        scrollRestoreTimer = setTimeout(() => {
-            scrollRestoreTimer = null;
-            try {
-                const currentUrl = new URL(contentView.webContents.getURL());
-                const key = currentUrl.pathname + currentUrl.search;
-                if (isScrollResumeExcluded(key)) return;
-                const savedHref = scrollResumeService.get(key);
-                if (!savedHref) return;
-                contentView.webContents
-                    .executeJavaScript(scrollResumeService.getRestoreScript(savedHref), true)
-                    .then((result: string) => {
-                        console.log(`[scroll] ${result}`);
-                        if (typeof result === 'string' && result.startsWith('not-found:')) {
-                            scrollResumeService.remove(key);
-                        }
-                    })
-                    .catch(() => undefined);
-            } catch (error) {
-                // restore is best-effort only
-            }
-        }, 1200);
-    }
-
     contentView.webContents.on('did-navigate-in-page', () => {
         updateNavigationState();
-        scheduleScrollRestore();
     });
 
     // Listen for page load events to manage refresh state
@@ -990,19 +1128,21 @@ async function init() {
     });
 
     function showOfflinePage() {
-        if (!cacheService) return;
+        if (!cacheService || !translationService) return;
         try {
-            const tracks = cacheService.getAudioList().slice(-60).reverse();
+            const t = (key: Parameters<TranslationService['translate']>[0]) => translationService.translate(key);
+            const esc = (s: string) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+            const tracks = cacheService.getOfflineTracks(100);
             const items = tracks
                 .map(
-                    (item, index) => `
-                    <div class="row" data-file="${encodeURIComponent(item.file)}" data-urn="${encodeURIComponent(item.urn)}">
+                    (track, index) => `
+                    <div class="row" data-index="${index}">
                         <button class="play" onclick="playIndex(${index})">▶</button>
-                        <span class="name">${item.urn.replace('soundcloud:tracks:', 'Трек #')}</span>
+                        <span class="name">${esc(`${t('offlineTrack')} ${track.urn.replace('soundcloud:tracks:', '#')}`)}</span>
+                        <span class="tag">${track.kind.toUpperCase()}</span>
                     </div>`,
                 )
                 .join('');
-            const fileList = tracks.map((item) => encodeURIComponent(item.file)).join('|');
             const html = `<!doctype html><html><head><meta charset="utf-8">
 <style>
  body{background:#0e0e12;color:#eee;font-family:system-ui,sans-serif;margin:0;padding:40px 0}
@@ -1010,29 +1150,96 @@ async function init() {
  h1{font-size:22px} .sub{color:#8a8a95;margin-bottom:24px}
  .row{display:flex;align-items:center;gap:12px;padding:10px 12px;border-radius:8px;background:#17171c;margin-bottom:6px}
  .row:hover{background:#1d1d24}
- .name{font-size:14px;flex:1}
+ .row.playing{background:#241a14;outline:1px solid #ff5500}
+ .name{font-size:14px;flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+ .tag{font-size:10px;color:#8a8a95;border:1px solid #333;border-radius:4px;padding:1px 5px}
  .play{background:#ff5500;color:#fff;border:none;border-radius:50%;width:34px;height:34px;font-size:13px;cursor:pointer}
  .btn{display:inline-block;padding:9px 16px;border-radius:6px;background:#2a2a33;color:#fff;text-decoration:none;margin-bottom:24px}
  audio{width:100%;margin-top:18px}
+ #status{color:#ff7a59;font-size:13px;min-height:18px;margin-top:10px}
 </style></head><body><div class="wrap">
-<h1>Нет сети — офлайн-режим</h1>
-<div class="sub">Треки уже в кеше, играй сколько влезет. Появится сеть — обнови страницу.</div>
-<a class="btn" href="https://soundcloud.com/discover">Повторить подключение</a>
-<div id="list">${items || '<div class="sub">Кеш аудио пока пустой — послушай что-нибудь, оно сохранится.</div>'}</div>
+<h1>${esc(t('offlineTitle'))}</h1>
+<div class="sub">${esc(t('offlineHint'))}</div>
+<a class="btn" href="https://soundcloud.com/discover">${esc(t('offlineRetry'))}</a>
+<div id="list">${items || `<div class="sub">${esc(t('offlineEmpty'))}</div>`}</div>
+<div id="status"></div>
 <audio id="player" controls></audio>
 <script>
-const files = "${fileList}".split('|').filter(Boolean);
-function playIndex(i){
-  const f = decodeURIComponent(files[i]);
-  const p = document.getElementById('player');
-  p.src = 'sc-cache://audio/' + encodeURIComponent(f);
-  p.play();
+const TRACKS = ${JSON.stringify(tracks)};
+const MSG = ${JSON.stringify({ unsupported: t('offlineUnsupportedHls'), cantPlay: t('offlineCantPlay') })};
+const player = document.getElementById('player');
+const statusEl = document.getElementById('status');
+let mediaSource = null;
+let playTask = 0;
+
+function setStatus(msg){ statusEl.textContent = msg || ''; }
+function markPlaying(i){
+  document.querySelectorAll('.row.playing').forEach(r => r.classList.remove('playing'));
+  const row = document.querySelector('.row[data-index="' + i + '"]');
+  if (row) row.classList.add('playing');
+}
+async function fetchBuffer(u){
+  const r = await fetch(u);
+  if (!r.ok) throw new Error('fetch ' + r.status);
+  return r.arrayBuffer();
+}
+async function playIndex(i){
+  const t = TRACKS[i];
+  if (!t) return;
+  const task = ++playTask;
+  setStatus('');
+  try {
+    if (t.kind === 'audio') {
+      player.src = t.url;
+      await player.play();
+    } else {
+      await playHls(t.url, task);
+    }
+    if (task === playTask) markPlaying(i);
+  } catch(e) {
+    setStatus(MSG.cantPlay);
+  }
+}
+async function playHls(url, task){
+  const res = await fetch(url);
+  if (!res.ok) throw new Error('playlist ' + res.status);
+  const text = await res.text();
+  const lines = text.split(/\\r?\\n/);
+  const mapLine = lines.find(l => l.indexOf('#EXT-X-MAP') === 0);
+  const mapMatch = mapLine && /URI="([^"]+)"/.exec(mapLine);
+  const segments = lines.map(l => l.trim()).filter(l => l && l[0] !== '#');
+  if (!mapMatch || !segments.length) { setStatus(MSG.unsupported); return; }
+  const mime = 'audio/mp4; codecs="mp4a.40.2"';
+  if (!window.MediaSource || !MediaSource.isTypeSupported(mime)) { setStatus(MSG.unsupported); return; }
+  if (mediaSource) {
+    try { if (mediaSource.readyState === 'open') mediaSource.endOfStream(); } catch(e){}
+    if (player.src.indexOf('blob:') === 0) URL.revokeObjectURL(player.src);
+  }
+  mediaSource = new MediaSource();
+  player.src = URL.createObjectURL(mediaSource);
+  await new Promise(res => mediaSource.addEventListener('sourceopen', res, { once: true }));
+  if (task !== playTask) return;
+  const sb = mediaSource.addSourceBuffer(mime);
+  sb.mode = 'segments';
+  const append = (buf) => new Promise((resolve, reject) => {
+    sb.addEventListener('updateend', resolve, { once: true });
+    sb.addEventListener('error', () => reject(new Error('append')), { once: true });
+    sb.appendBuffer(buf);
+  });
+  await append(await fetchBuffer(mapMatch[1])); // fMP4 init segment
+  if (task !== playTask) return;
+  player.play();
+  for (const seg of segments) {
+    if (task !== playTask) return;
+    await append(await fetchBuffer(seg));
+  }
+  if (text.indexOf('#EXT-X-ENDLIST') >= 0 && mediaSource.readyState === 'open') {
+    mediaSource.endOfStream();
+  }
 }
 </script>
 </div></body></html>`;
-            contentView.webContents.loadURL(
-                'data:text/html;charset=utf-8,' + encodeURIComponent(html),
-            );
+            contentView.webContents.loadURL('data:text/html;charset=utf-8,' + encodeURIComponent(html));
         } catch (error) {
             console.error('[offline] failed to render offline page:', error);
         }
@@ -1090,6 +1297,9 @@ function playIndex(i){
     contentView.webContents.on('did-finish-load', async () => {
         await lastFmService.authenticate();
 
+        // the cache layer cannot read cookies itself — hand the oauth cookie over on every load
+        syncAuthCookie();
+
         // Get the current language from the page FIRST
         await getLanguage();
 
@@ -1127,23 +1337,11 @@ function playIndex(i){
             // Inject audio monitoring script
             await contentView.webContents.executeJavaScript(audioMonitorScript);
 
-            // Inject scroll-position recorder and try to restore the saved spot
-            if (store.get('scrollResumeEnabled', true) && scrollResumeService) {
-                await contentView.webContents.executeJavaScript(scrollResumeService.getContentScript());
-                const currentUrl = new URL(contentView.webContents.getURL());
-                const key = currentUrl.pathname + currentUrl.search;
-                const savedHref = isScrollResumeExcluded(key) ? undefined : scrollResumeService.get(key);
-                if (savedHref) {
-                    contentView.webContents
-                        .executeJavaScript(scrollResumeService.getRestoreScript(savedHref), true)
-                        .then((result: string) => {
-                            console.log(`[scroll] ${result}`);
-                            if (typeof result === 'string' && result.startsWith('not-found:')) {
-                                scrollResumeService.remove(key);
-                            }
-                        })
-                        .catch(() => undefined);
-                }
+            // "Already heard" badges on tracks in lists
+            if (cacheService && store.get('playedMarkEnabled', true)) {
+                await contentView.webContents
+                    .executeJavaScript(cacheService.getPlayedBadgeScript())
+                    .catch(() => undefined);
             }
 
             // Re-inject all enabled plugin content scripts
@@ -1208,8 +1406,7 @@ function playIndex(i){
         } else if (key === 'appLanguage') {
             const lang = String(data.value ?? 'en');
             store.set('appLanguage', lang);
-            translationService.setLanguage(lang as any);
-            settingsManager.updateTranslations(translationService);
+            applyLanguageToUi(lang);
             // reload the SoundCloud page so Accept-Language kicks in for the site too
             try {
                 const current = contentView.webContents.getURL();
@@ -1218,6 +1415,32 @@ function playIndex(i){
                 }
             } catch (error) {
                 console.error('[language] reload failed:', error);
+            }
+        } else if (key === 'playedMarkEnabled') {
+            if (data.value) {
+                contentView?.webContents.executeJavaScript(cacheService.getPlayedBadgeScript()).catch(() => undefined);
+            } else {
+                contentView?.webContents
+                    .executeJavaScript(
+                        `(function(){
+                        window.__scPlayedBadgeActive = false;
+                        var s = document.getElementById('sc-played-style');
+                        if (s) s.remove();
+                        document.querySelectorAll('.sc-played-mark').forEach(function(el){ el.remove(); });
+                    })();`,
+                    )
+                    .catch(() => undefined);
+            }
+        } else if (key === 'cacheMaxMB') {
+            cacheService?.enforceLimit();
+        } else if (key.startsWith('rpc')) {
+            // any Discord RPC customization change: re-render + resend + refresh preview
+            presenceService.updatePresence(lastTrackInfo as any);
+            if (settingsManager) {
+                settingsManager.getView()?.webContents.send('presence-preview-update', {
+                    ...lastTrackInfo,
+                    rpcPreview: presenceService.getPreviewInfo(lastTrackInfo),
+                });
             }
         } else if (key === 'autoUpdaterEnabled') {
             if (data.value) {
@@ -1235,54 +1458,6 @@ function playIndex(i){
             applyThemeToContent(isDarkTheme);
         } else if (key === 'hidePromotions' || key === 'hideEventsNearYou' || key === 'hideArtistUpsells') {
             applyThemeToContent(isDarkTheme);
-        }
-    });
-
-    // handle account switching
-    ipcMain.handle('get-accounts', () => {
-        return {
-            accounts: store.get('accounts', [{ id: 'default', name: 'Main Account' }]),
-            currentAccountId: store.get('currentAccountId', 'default'),
-        };
-    });
-
-    ipcMain.on('switch-account', (_, accountId) => {
-        store.set('currentAccountId', accountId);
-        app.relaunch();
-        app.quit();
-    });
-
-    ipcMain.on('add-account', () => {
-        const newId = `acc_${Date.now()}`;
-        const accounts = store.get('accounts', [{ id: 'default', name: 'Main Account' }]);
-        accounts.push({ id: newId, name: 'New Account' });
-        store.set('accounts', accounts);
-        store.set('currentAccountId', newId);
-        app.relaunch();
-        app.quit();
-    });
-
-    ipcMain.on('logout-account', async () => {
-        const currentId = store.get('currentAccountId', 'default');
-
-        if (contentView) {
-            // log out of session
-            await contentView.webContents.session.clearStorageData();
-        }
-
-        // if not default account, remove from list
-        if (currentId !== 'default') {
-            const accounts = store.get('accounts', [{ id: 'default', name: 'Main Account' }]);
-            const filteredAccounts = accounts.filter((a: any) => a.id !== currentId);
-
-            store.set('accounts', filteredAccounts);
-            store.set('currentAccountId', 'default'); // Switch back to main
-
-            app.relaunch();
-            app.quit();
-        } else {
-            // if default account, reload page logged out
-            if (contentView) contentView.webContents.reload();
         }
     });
 
@@ -1353,10 +1528,519 @@ function playIndex(i){
                     }
                 }
             }
-        } catch (e) {
+        } catch {
             // silently ignore if page navigating
         }
     }, 5000);
+}
+
+/** Account manager IPC — registered before the settings panel loads (it invokes get-accounts on open). */
+function registerAccountHandlers() {
+    ipcMain.handle('get-accounts', () => {
+        return {
+            accounts: store.get('accounts', [{ id: 'default', name: 'Main Account' }]),
+            currentAccountId: store.get('currentAccountId', 'default'),
+        };
+    });
+
+    ipcMain.on('switch-account', (_, accountId) => {
+        store.set('currentAccountId', accountId);
+        app.relaunch();
+        app.quit();
+    });
+
+    ipcMain.on('add-account', () => {
+        const newId = `acc_${Date.now()}`;
+        const accounts = store.get('accounts', [{ id: 'default', name: 'Main Account' }]);
+        accounts.push({ id: newId, name: 'New Account' });
+        store.set('accounts', accounts);
+        store.set('currentAccountId', newId);
+        app.relaunch();
+        app.quit();
+    });
+
+    ipcMain.on('logout-account', async () => {
+        const currentId = store.get('currentAccountId', 'default');
+
+        if (contentView) {
+            // log out of session
+            await contentView.webContents.session.clearStorageData();
+        }
+
+        // if not default account, remove from list
+        if (currentId !== 'default') {
+            const accounts = store.get('accounts', [{ id: 'default', name: 'Main Account' }]);
+            const filteredAccounts = accounts.filter((a: any) => a.id !== currentId);
+
+            store.set('accounts', filteredAccounts);
+            store.set('currentAccountId', 'default'); // Switch back to main
+
+            app.relaunch();
+            app.quit();
+        } else {
+            // if default account, reload page logged out
+            if (contentView) contentView.webContents.reload();
+        }
+    });
+}
+
+interface PlaylistTrackEntry {
+    id: number;
+    urn: string;
+    title: string;
+    author: string;
+    permalink: string;
+    duration: number;
+}
+
+function isTrustedSettingsSender(event: IpcMainEvent | IpcMainInvokeEvent): boolean {
+    const view = settingsManager?.getView();
+    return !!view && event.sender === view.webContents;
+}
+
+/** Live auth header: web-traffic capture first, the oauth_token cookie (browser-style auth) second. */
+async function getApiAuthHeader(): Promise<string> {
+    const captured = cacheService?.getAuthToken();
+    if (captured) return captured;
+    const cookieValue = cacheService?.getAuthCookie();
+    if (cookieValue) return `OAuth ${cookieValue}`;
+    try {
+        // filter by url, not domain: the cookie lives on "soundcloud.com" (no leading dot)
+        const cookies = await contentView.webContents.session.cookies.get({ url: 'https://soundcloud.com' });
+        const oauth = cookies.find((c) => c.name === 'oauth_token');
+        if (oauth?.value) {
+            const value = decodeURIComponent(oauth.value);
+            cacheService?.noteAuthCookie(value);
+            return `OAuth ${value}`;
+        }
+    } catch {}
+    throw new Error('no-session');
+}
+
+/** Hands the oauth cookie to the cache layer on every page load (auth for api-page caching). */
+async function syncAuthCookie() {
+    try {
+        if (!contentView || !cacheService) return;
+        const cookies = await contentView.webContents.session.cookies.get({ url: 'https://soundcloud.com' });
+        const oauth = cookies.find((c) => c.name === 'oauth_token');
+        cacheService.noteAuthCookie(oauth?.value ? decodeURIComponent(oauth.value) : '');
+    } catch {
+        // auth sync is best-effort
+    }
+}
+
+/** Current account uid, cached in the store after the first /me call. */
+async function getMyUid(clientId: string): Promise<number> {
+    const cached = Number(store.get('lastUserId', 0));
+    if (cached > 0) return cached;
+    const me = await scApiFetchJson(`https://api-v2.soundcloud.com/me?client_id=${clientId}`);
+    const uid = Number(me?.id);
+    if (!uid) throw new Error('no user id');
+    store.set('lastUserId', uid);
+    return uid;
+}
+
+async function scApiFetchJson(url: string, method = 'GET', body?: unknown, retried = false): Promise<any> {
+    const authHeader = await getApiAuthHeader();
+    const res = await fetch(url, {
+        method,
+        headers: {
+            Authorization: authHeader,
+            Accept: 'application/json',
+            // api-v2 rejects bot-looking clients: pose as the app's own page
+            'User-Agent': globalUserAgent,
+            Referer: 'https://soundcloud.com/',
+            Origin: 'https://soundcloud.com',
+            ...(body ? { 'Content-Type': 'application/json' } : {}),
+        },
+        body: body ? JSON.stringify(body) : undefined,
+    });
+    if (!res.ok) {
+        // captured header may be expired: drop it once and try again (cookie takes over)
+        if (res.status === 401 && !retried) {
+            cacheService?.clearAuthToken();
+            return scApiFetchJson(url, method, body, true);
+        }
+        throw new Error(`api http ${res.status}`);
+    }
+    return res.json();
+}
+
+function parsePlaylistFile(filePath: string): PlaylistTrackEntry[] {
+    const data = JSON.parse(readFileSync(filePath, 'utf-8'));
+    const raw: unknown[] = Array.isArray(data) ? data : Array.isArray(data?.tracks) ? data.tracks : [];
+    const tracks: PlaylistTrackEntry[] = [];
+    for (const item of raw as any[]) {
+        const id = Number(item?.id);
+        if (!Number.isFinite(id) || id <= 0) continue;
+        tracks.push({
+            id,
+            urn: String(item?.urn ?? `soundcloud:tracks:${id}`),
+            title: String(item?.title ?? ''),
+            author: String(item?.author ?? ''),
+            permalink: String(item?.permalink ?? ''),
+            duration: Number(item?.duration) || 0,
+        });
+    }
+    return tracks;
+}
+
+function registerPlaylistHandlers() {
+    // Export every liked track of the current account into a JSON file.
+    ipcMain.handle('export-likes', async (event) => {
+        if (!isTrustedSettingsSender(event)) return { error: 'denied' };
+        try {
+            const clientId = cacheService?.getClientId();
+            if (!clientId) return { error: 'noClientId' };
+            const uid = await getMyUid(clientId);
+            const limit = 50;
+            let nextHref: string | null =
+                `https://api-v2.soundcloud.com/users/${uid}/likes?limit=${limit}&client_id=${clientId}&linked_partitioning=1`;
+            const tracks: PlaylistTrackEntry[] = [];
+            while (nextHref) {
+                const page = await scApiFetchJson(nextHref);
+                for (const item of page?.collection ?? []) {
+                    const t = item?.track ?? item;
+                    if (t?.id && t?.permalink_url) {
+                        tracks.push({
+                            id: Number(t.id),
+                            urn: String(t.urn ?? `soundcloud:tracks:${t.id}`),
+                            title: String(t.title ?? ''),
+                            author: String(t.user?.username ?? ''),
+                            permalink: String(t.permalink_url),
+                            duration: Number(t.duration) || 0,
+                        });
+                    }
+                }
+                const href = page?.next_href ? String(page.next_href) : '';
+                nextHref = href ? (href.includes('client_id') ? href : `${href}&client_id=${clientId}`) : null;
+                if (tracks.length > 50000) break;
+            }
+            if (!tracks.length) return { error: 'empty' };
+            const result = await dialog.showSaveDialog({
+                defaultPath: 'soundcloud-likes.json',
+                filters: [{ name: 'JSON', extensions: ['json'] }],
+            });
+            if (result.canceled || !result.filePath) return { canceled: true };
+            writeFileSync(
+                result.filePath,
+                JSON.stringify(
+                    { version: 2, kind: 'likes', exportedAt: new Date().toISOString(), count: tracks.length, tracks },
+                    null,
+                    1,
+                ),
+            );
+            return { ok: true, count: tracks.length, file: result.filePath };
+        } catch (error) {
+            return { error: String((error as Error)?.message ?? error) };
+        }
+    });
+
+    // Preview what an import file actually contains.
+    ipcMain.handle('import-preview', async (event) => {
+        if (!isTrustedSettingsSender(event)) return { error: 'denied' };
+        try {
+            const result = await dialog.showOpenDialog({
+                filters: [{ name: 'JSON', extensions: ['json'] }],
+                properties: ['openFile'],
+            });
+            if (result.canceled || !result.filePaths?.length) return { canceled: true };
+            const tracks = parsePlaylistFile(result.filePaths[0]);
+            if (!tracks.length) return { error: 'empty' };
+            return { ok: true, count: tracks.length, sample: tracks.slice(0, 100), file: result.filePaths[0] };
+        } catch (error) {
+            return { error: String((error as Error)?.message ?? error) };
+        }
+    });
+
+    // Export every playlist of the current account (with full track lists into one file).
+    ipcMain.handle('export-playlists', async (event) => {
+        if (!isTrustedSettingsSender(event)) return { error: 'denied' };
+        try {
+            const clientId = cacheService?.getClientId();
+            if (!clientId) return { error: 'noClientId' };
+            const playlistUid = await getMyUid(clientId);
+            const limit = 50;
+            let nextHref: string | null =
+                `https://api-v2.soundcloud.com/users/${playlistUid}/playlists?limit=${limit}&client_id=${clientId}&linked_partitioning=1`;
+            const playlists: Array<{ title: string; sharing: string; trackIds: number[] }> = [];
+            const allIds = new Set<number>();
+            while (nextHref) {
+                const page = await scApiFetchJson(nextHref);
+                for (const pl of page?.collection ?? []) {
+                    const trackIds: number[] = (pl?.tracks ?? [])
+                        .map((t: any) => Number(t?.id))
+                        .filter((id: number) => Number.isFinite(id) && id > 0);
+                    playlists.push({
+                        title: String(pl?.title ?? 'Playlist'),
+                        sharing: String(pl?.sharing ?? 'private'),
+                        trackIds,
+                    });
+                    trackIds.forEach((id) => allIds.add(id));
+                }
+                const href = page?.next_href ? String(page.next_href) : '';
+                nextHref = href ? (href.includes('client_id') ? href : `${href}&client_id=${clientId}`) : null;
+                if (playlists.length > 500) break;
+            }
+
+            // resolve full metadata for every track id (batched, 50 ids per call)
+            const meta = new Map<number, PlaylistTrackEntry>();
+            const ids = [...allIds];
+            for (let i = 0; i < ids.length; i += 50) {
+                const chunk = ids.slice(i, i + 50);
+                const list = await scApiFetchJson(
+                    `https://api-v2.soundcloud.com/tracks?ids=${chunk.join(',')}&client_id=${clientId}`,
+                );
+                for (const t of Array.isArray(list) ? list : []) {
+                    if (!t?.id) continue;
+                    meta.set(Number(t.id), {
+                        id: Number(t.id),
+                        urn: String(t.urn ?? `soundcloud:tracks:${t.id}`),
+                        title: String(t.title ?? ''),
+                        author: String(t.user?.username ?? ''),
+                        permalink: String(t.permalink_url ?? ''),
+                        duration: Number(t.duration) || 0,
+                    });
+                }
+            }
+
+            const out = {
+                version: 2,
+                kind: 'playlists',
+                exportedAt: new Date().toISOString(),
+                playlists: playlists.map((pl) => ({
+                    title: pl.title,
+                    sharing: pl.sharing,
+                    trackCount: pl.trackIds.length,
+                    tracks: pl.trackIds.map((id) => meta.get(id)).filter(Boolean) as PlaylistTrackEntry[],
+                })),
+            };
+            const result = await dialog.showSaveDialog({
+                defaultPath: 'soundcloud-playlists.json',
+                filters: [{ name: 'JSON', extensions: ['json'] }],
+            });
+            if (result.canceled || !result.filePath) return { canceled: true };
+            writeFileSync(result.filePath, JSON.stringify(out, null, 1));
+            return { ok: true, count: ids.length, playlists: playlists.length, file: result.filePath };
+        } catch (error) {
+            return { error: String((error as Error)?.message ?? error) };
+        }
+    });
+
+    // List the account's own playlists (for the export selector in settings).
+    ipcMain.handle('get-playlists', async (event) => {
+        if (!isTrustedSettingsSender(event)) return { error: 'denied' };
+        try {
+            const clientId = cacheService?.getClientId();
+            if (!clientId) return { error: 'noClientId' };
+            const myUid = await getMyUid(clientId);
+            let nextHref: string | null =
+                `https://api-v2.soundcloud.com/users/${myUid}/playlists?limit=50&client_id=${clientId}&linked_partitioning=1`;
+            const out: Array<{ id: number; title: string; trackCount: number }> = [];
+            while (nextHref) {
+                const page = await scApiFetchJson(nextHref);
+                for (const pl of page?.collection ?? []) {
+                    out.push({
+                        id: Number(pl?.id),
+                        title: String(pl?.title ?? ''),
+                        trackCount: Number(pl?.track_count ?? pl?.tracks?.length ?? 0) || 0,
+                    });
+                }
+                const href = page?.next_href ? String(page.next_href) : '';
+                nextHref = href ? (href.includes('client_id') ? href : `${href}&client_id=${clientId}`) : null;
+                if (out.length > 500) break;
+            }
+            return { ok: true, playlists: out };
+        } catch (error) {
+            return { error: String((error as Error)?.message ?? error) };
+        }
+    });
+
+    // Export ONE chosen playlist (full metadata for every track inside).
+    ipcMain.handle('export-playlist', async (event, playlistId: number) => {
+        if (!isTrustedSettingsSender(event)) return { error: 'denied' };
+        try {
+            const clientId = cacheService?.getClientId();
+            if (!clientId) return { error: 'noClientId' };
+            const id = Number(playlistId);
+            if (!Number.isFinite(id) || id <= 0) return { error: 'bad-id' };
+            const pl = await scApiFetchJson(`https://api-v2.soundcloud.com/playlists/${id}?client_id=${clientId}`);
+            if (!pl || typeof pl !== 'object') return { error: 'not-found' };
+
+            const stubs: any[] = Array.isArray(pl.tracks) ? pl.tracks : [];
+            // /playlists/{id} usually returns full track objects, but resolve id-stubs if needed
+            const needMeta = stubs
+                .filter((t) => t?.id && !t.permalink_url)
+                .map((t) => Number(t.id))
+                .filter((n) => Number.isFinite(n) && n > 0);
+            const meta = new Map<number, PlaylistTrackEntry>();
+            for (let i = 0; i < needMeta.length; i += 50) {
+                const chunk = needMeta.slice(i, i + 50);
+                const list = await scApiFetchJson(
+                    `https://api-v2.soundcloud.com/tracks?ids=${chunk.join(',')}&client_id=${clientId}`,
+                );
+                for (const t of Array.isArray(list) ? list : []) {
+                    if (!t?.id) continue;
+                    meta.set(Number(t.id), {
+                        id: Number(t.id),
+                        urn: String(t.urn ?? `soundcloud:tracks:${t.id}`),
+                        title: String(t.title ?? ''),
+                        author: String(t.user?.username ?? ''),
+                        permalink: String(t.permalink_url ?? ''),
+                        duration: Number(t.duration) || 0,
+                    });
+                }
+            }
+
+            const tracks: PlaylistTrackEntry[] = [];
+            for (const t of stubs) {
+                const tid = Number(t?.id);
+                if (!Number.isFinite(tid) || tid <= 0) continue;
+                const resolved = meta.get(tid);
+                tracks.push(
+                    resolved ?? {
+                        id: tid,
+                        urn: String(t.urn ?? `soundcloud:tracks:${tid}`),
+                        title: String(t.title ?? ''),
+                        author: String(t.user?.username ?? ''),
+                        permalink: String(t.permalink_url ?? ''),
+                        duration: Number(t.duration) || 0,
+                    },
+                );
+            }
+            if (!tracks.length) return { error: 'empty' };
+
+            const title = String(pl.title ?? `playlist-${id}`).slice(0, 80);
+            const safeFileName = title.replace(/[\\/:*?"<>|]/g, '_').slice(0, 60) || `playlist-${id}`;
+            const result = await dialog.showSaveDialog({
+                defaultPath: `soundcloud-playlist-${safeFileName}.json`,
+                filters: [{ name: 'JSON', extensions: ['json'] }],
+            });
+            if (result.canceled || !result.filePath) return { canceled: true };
+            const out = {
+                version: 2,
+                kind: 'playlist',
+                exportedAt: new Date().toISOString(),
+                title,
+                sharing: String(pl.sharing ?? 'private'),
+                trackCount: tracks.length,
+                tracks,
+            };
+            writeFileSync(result.filePath, JSON.stringify(out, null, 1));
+            return { ok: true, count: tracks.length, title, file: result.filePath };
+        } catch (error) {
+            return { error: String((error as Error)?.message ?? error) };
+        }
+    });
+
+    // Import a JSON file: likes-file restores likes, playlists-file recreates the playlists,
+    // plain track list becomes one fresh private playlist.
+    ipcMain.handle('import-playlist', async (event, playlistName: string) => {
+        if (!isTrustedSettingsSender(event)) return { error: 'denied' };
+        const progress = (done: number, total: number) => {
+            settingsManager?.getView()?.webContents.send('playlist-import-progress', { done, total });
+        };
+        try {
+            const clientId = cacheService?.getClientId();
+            if (!clientId) return { error: 'noClientId' };
+            const result = await dialog.showOpenDialog({
+                filters: [{ name: 'JSON', extensions: ['json'] }],
+                properties: ['openFile'],
+            });
+            if (result.canceled || !result.filePaths?.length) return { canceled: true };
+            let data = JSON.parse(readFileSync(result.filePaths[0], 'utf-8'));
+
+            const CHUNK = 200; // api-v2 rejects oversized track arrays
+            const createPlaylist = async (title: string, tracks: Array<{ id: number }>) => {
+                const created = await scApiFetchJson(
+                    `https://api-v2.soundcloud.com/playlists?client_id=${clientId}`,
+                    'POST',
+                    {
+                        playlist: {
+                            title: title.slice(0, 100) || `Imported ${new Date().toISOString().slice(0, 10)}`,
+                            description: 'Imported by soundcloud-rpc',
+                            sharing: 'private',
+                            tracks: tracks.slice(0, CHUNK).map((t) => ({ id: t.id })),
+                        },
+                    },
+                );
+                const playlistId = Number(created?.id);
+                if (!playlistId) throw new Error('no playlist id in response');
+                for (let i = CHUNK; i < tracks.length; i += CHUNK) {
+                    await scApiFetchJson(
+                        `https://api-v2.soundcloud.com/playlists/${playlistId}/tracks?client_id=${clientId}`,
+                        'POST',
+                        { tracks: tracks.slice(i, i + CHUNK).map((t) => ({ id: t.id })) },
+                    );
+                }
+                return { id: playlistId, url: String(created?.permalink_url ?? '') };
+            };
+
+            // single-playlist export normalizes into the same shape
+            if (data?.kind === 'playlist' && Array.isArray(data?.tracks)) {
+                data = { playlists: [{ title: playlistName || data.title, tracks: data.tracks }] };
+            }
+
+            // case A: playlists export -> recreate each playlist under its original name
+            if (Array.isArray(data?.playlists) && data.playlists.length) {
+                const total = data.playlists.reduce(
+                    (sum: number, pl: any) => sum + (Array.isArray(pl?.tracks) ? pl.tracks.length : 0),
+                    0,
+                );
+                let done = 0;
+                const createdUrls: string[] = [];
+                progress(0, Math.max(total, 1));
+                for (const pl of data.playlists as any[]) {
+                    const ids = (pl?.tracks ?? [])
+                        .map((t: any) => ({ id: Number(t?.id) }))
+                        .filter((t: any) => Number.isFinite(t.id) && t.id > 0);
+                    if (!ids.length) continue;
+                    const created = await createPlaylist(String(pl?.title ?? ''), ids);
+                    createdUrls.push(created.url);
+                    done += ids.length;
+                    progress(done, total);
+                }
+                if (!createdUrls.length) return { error: 'empty' };
+                return { ok: true, count: done, playlists: createdUrls.length, url: createdUrls[0] ?? '' };
+            }
+
+            const tracks = parsePlaylistFile(result.filePaths[0]);
+            if (!tracks.length) return { error: 'empty' };
+
+            // case B: likes export -> put the likes back on the account (with playlist fallback)
+            if (data?.kind === 'likes' || (data?.version === 1 && !playlistName)) {
+                try {
+                    const me = await scApiFetchJson(`https://api-v2.soundcloud.com/me?client_id=${clientId}`);
+                    const uid = Number(me?.id);
+                    if (!uid) throw new Error('no user id');
+                    progress(0, tracks.length);
+                    for (let i = 0; i < tracks.length; i++) {
+                        await scApiFetchJson(
+                            `https://api-v2.soundcloud.com/users/${uid}/likes/tracks/${tracks[i].id}?client_id=${clientId}`,
+                            'PUT',
+                        );
+                        progress(i + 1, tracks.length);
+                        if (i % 20 === 19) await new Promise((resolve) => setTimeout(resolve, 300));
+                    }
+                    return { ok: true, count: tracks.length, liked: true };
+                } catch (error) {
+                    // likes endpoint changed/shape unexpected -> drop into playlist creation below
+                    console.warn('[import] likes restore failed, creating playlist instead:', error);
+                }
+            }
+
+            // case C: plain track list -> one playlist (named after the input or the file)
+            const title =
+                (typeof playlistName === 'string' && playlistName.trim().slice(0, 100)) ||
+                `Imported ${new Date().toISOString().slice(0, 10)}`;
+            progress(0, tracks.length);
+            const created = await createPlaylist(title, tracks);
+            progress(tracks.length, tracks.length);
+            return { ok: true, count: tracks.length, url: created.url, id: created.id };
+        } catch (error) {
+            return { error: String((error as Error)?.message ?? error) };
+        }
+    });
 }
 
 function setupMemoryPressureHandler() {
@@ -1721,9 +2405,6 @@ app.on('before-quit', () => {
     if (shortcutService) {
         shortcutService.destroy();
     }
-    if (scrollResumeService) {
-        scrollResumeService.flush();
-    }
     if (cacheService) {
         cacheService.flush();
     }
@@ -1798,6 +2479,23 @@ function setupAudioHandler() {
 
         cacheService?.noteTrackInfo(result);
 
+        // remember the permalink for "already heard" marks and tag open lists live
+        if (result.url) {
+            cacheService?.markPlayedUrl(result.url);
+            try {
+                const playedPath = new URL(result.url).pathname.split('?')[0];
+                if (playedPath.startsWith('/')) {
+                    contentView.webContents
+                        .executeJavaScript(
+                            `(window.__scPlayedAdd && window.__scPlayedAdd(${JSON.stringify(playedPath)}))`,
+                        )
+                        .catch(() => undefined);
+                }
+            } catch {
+                // not an absolute url - nothing to mark
+            }
+        }
+
         if (pluginService) {
             pluginService.notifyTrackChange(result as unknown as Record<string, unknown>);
         }
@@ -1831,9 +2529,12 @@ function setupAudioHandler() {
             await presenceService.updatePresence(result);
         }
 
-        // update rich presence preview in settings
+        // update rich presence preview in settings (with the exact strings Discord will show)
         if (settingsManager) {
-            settingsManager.getView()?.webContents.send('presence-preview-update', result);
+            settingsManager.getView()?.webContents.send('presence-preview-update', {
+                ...result,
+                rpcPreview: presenceService.getPreviewInfo(result),
+            });
         }
 
         if (thumbarService) {

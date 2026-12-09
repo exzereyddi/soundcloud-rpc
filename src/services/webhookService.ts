@@ -1,5 +1,4 @@
 import type ElectronStore = require('electron-store');
-import fetch from 'cross-fetch';
 import { normalizeTrackInfo } from '../utils/trackParser';
 import type { WebhookTrackData as WebhookInputData } from '../types';
 

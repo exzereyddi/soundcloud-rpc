@@ -40,7 +40,8 @@ export const audioMonitorScript = `
     const durationEl = document.querySelector('.playbackTimeline__duration span:last-child');
     const urlEl = document.querySelector('.playbackSoundBadge__titleLink');
     const likeButtonEl = document.querySelector('.playbackSoundBadge__like');
-    
+    const mediaEl = document.querySelector('video, audio');
+
     return {
       title: artworkEl ? artworkEl.getAttribute('aria-label') : '',
       author: authorEl ? authorEl.textContent.trim() : '',
@@ -49,7 +50,8 @@ export const audioMonitorScript = `
       duration: durationEl ? durationEl.textContent.trim() : '',
       isPlaying: isPlaying,
       isLiked: likeButtonEl ? likeButtonEl.classList.contains('sc-button-selected') : false,
-      url: urlEl ? urlEl.href.split('?')[0] : ''
+      url: urlEl ? urlEl.href.split('?')[0] : '',
+      volume: mediaEl && typeof mediaEl.volume === 'number' ? Math.round(mediaEl.volume * 100) / 100 : -1
     };
   }
 

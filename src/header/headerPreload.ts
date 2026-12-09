@@ -11,7 +11,12 @@ const SEND_CHANNELS = new Set([
     'title-bar-double-click',
 ]);
 
-const INVOKE_CHANNELS = new Set(['get-navigation-controls-enabled', 'get-theme-colors', 'is-maximized']);
+const INVOKE_CHANNELS = new Set([
+    'get-navigation-controls-enabled',
+    'get-theme-colors',
+    'is-maximized',
+    'get-translations',
+]);
 
 const ON_CHANNELS = new Set([
     'navigation-controls-toggle',
@@ -19,6 +24,7 @@ const ON_CHANNELS = new Set([
     'refresh-state-changed',
     'theme-changed',
     'theme-colors-changed',
+    'update-translations',
 ]);
 
 contextBridge.exposeInMainWorld('headerAPI', {

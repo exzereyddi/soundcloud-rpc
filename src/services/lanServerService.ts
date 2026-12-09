@@ -20,6 +20,7 @@ export class LanServerService {
         private getTrackInfo: () => any,
         private getStats: () => any,
         private getArtPath: (url: string) => string | null,
+        private translate: (key: string) => string = (key) => key,
     ) {
         this.sync();
     }
@@ -91,13 +92,22 @@ export class LanServerService {
             }
             res.statusCode = 404;
             res.end('not found');
-        } catch (error) {
+        } catch {
             res.statusCode = 500;
             res.end('error');
         }
     }
 
     private widgetHtml(): string {
+        const t = this.translate;
+        const strings = JSON.stringify({
+            nowPlaying: t('lanNowPlaying'),
+            idle: t('lanIdle'),
+            noConnection: t('lanNoConnection'),
+            openTrack: t('lanOpenTrack'),
+            paused: t('lanPaused'),
+            playing: t('lanPlaying'),
+        });
         return `<!doctype html>
 <html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <title>SoundCloud RPC</title>
@@ -113,18 +123,19 @@ export class LanServerService {
 </style></head>
 <body><div class="card" id="c">loading...</div>
 <script>
+const S = ${strings};
 async function tick(){
  try{
   const r = await fetch('/now.json'); const d = await r.json();
   const t = d.track || {};
   const el = document.getElementById('c');
-  if(!t || !t.title){ el.innerHTML = '<h1>SoundCloud</h1><div class="a">ничего не играет</div>'; return; }
+  if(!t || !t.title){ el.innerHTML = '<h1>SoundCloud</h1><div class="a">'+S.idle+'</div>'; return; }
   const art = t.artwork ? '/artwork?url=' + encodeURIComponent(t.artwork.replace('50x50.','t500x500.')) : '';
-  const open = t.url ? '<a class="btn" target="_blank" href="'+t.url+'">Открыть трек</a>' : '';
+  const open = t.url ? '<a class="btn" target="_blank" href="'+t.url+'">'+S.openTrack+'</a>' : '';
   el.innerHTML = (art?'<img src="'+art+'" onerror="this.remove()">':'') +
-   '<h1>Сейчас играет</h1><div class="t">'+(t.title||'')+'</div><div class="a">'+(t.author||'')+'</div>'+
-   '<div>'+(t.isPlaying?'<b>▶ играет</b>':'пауза')+'</div>'+open;
- }catch(e){ document.getElementById('c').innerHTML='<h1>SoundCloud</h1><div class="a">нет связи</div>'; }
+   '<h1>'+S.nowPlaying+'</h1><div class="t">'+(t.title||'')+'</div><div class="a">'+(t.author||'')+'</div>'+
+   '<div>'+(t.isPlaying?'<b>▶ '+S.playing+'</b>':S.paused)+'</div>'+open;
+ }catch(e){ document.getElementById('c').innerHTML='<h1>SoundCloud</h1><div class="a">'+S.noConnection+'</div>'; }
 }
 tick(); setInterval(tick, 5000);
 </script></body></html>`;

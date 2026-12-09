@@ -23,7 +23,7 @@ module.exports = {
         if (title === lastTitle) return; // same track, skip
         lastTitle = title;
         const author = String(track.author || 'Unknown Artist');
-        // real notification thanks to the plugin sandbox API
-        notify('♪ ' + title, author);
+        // real notification + cover art from the local artwork cache
+        notify(title, author, String(track.artwork || ''));
     },
 };

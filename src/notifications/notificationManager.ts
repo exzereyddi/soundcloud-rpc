@@ -88,6 +88,7 @@ export class NotificationManager {
         const textColor = this.themeColors?.text || '#ffffff';
 
         const html = `
+        <meta charset="utf-8">
         <style>
             body {
                 margin: 0;
@@ -146,6 +147,6 @@ export class NotificationManager {
             setTimeout(() => this.displayNext(), 100);
         });
 
-        view.webContents.loadURL(`data:text/html,${encodeURIComponent(html)}`);
+        view.webContents.loadURL(`data:text/html;charset=utf-8,${encodeURIComponent(html)}`);
     }
 }

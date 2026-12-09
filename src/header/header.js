@@ -6,6 +6,31 @@ const ipcRenderer = {
 };
 const platform = window.headerAPI.platform;
 
+// localized UI strings (titles/tooltips), refreshed on language change
+let uiStrings = {};
+function t(key, fallback) {
+    return (uiStrings && uiStrings[key]) || fallback;
+}
+function applyTranslations(strings) {
+    if (strings) uiStrings = strings;
+    document.querySelectorAll('[data-i18n-title]').forEach((el) => {
+        const key = el.getAttribute('data-i18n-title');
+        if (key && uiStrings[key]) {
+            el.setAttribute('title', uiStrings[key]);
+            el.setAttribute('aria-label', uiStrings[key]);
+        }
+    });
+    updateWindowControls();
+    updateNavigationState({ refreshing: isRefreshing });
+}
+function loadTranslations() {
+    ipcRenderer
+        .invoke('get-translations')
+        .then(applyTranslations)
+        .catch(() => {});
+}
+ipcRenderer.on('update-translations', loadTranslations);
+
 let isMaximized = false;
 let isDarkTheme = true;
 let canGoBack = false;
@@ -72,7 +97,9 @@ function updateNavigationState(state = {}) {
         isRefreshing = state.refreshing;
         if (navButtons.refresh) {
             navButtons.refresh.classList.toggle('refreshing', isRefreshing);
-            navButtons.refresh.title = isRefreshing ? 'Cancel Refresh' : 'Refresh Page';
+            navButtons.refresh.title = isRefreshing
+                ? t('navCancel', 'Cancel Refresh')
+                : t('navRefresh', 'Refresh Page');
         }
     }
 
@@ -91,8 +118,9 @@ function updateWindowControls() {
         setIconGlyph(maximizeGlyphEl, isMaximized ? SEGOE_GLYPHS.restore : SEGOE_GLYPHS.maximize);
 
         // Update the button title
-        document.getElementById('maximize-btn').title = isMaximized ? 'Restore' : 'Maximize';
-        document.getElementById('maximize-btn').setAttribute('aria-label', isMaximized ? 'Restore' : 'Maximize');
+        const maximizeLabel = isMaximized ? t('windowRestore', 'Restore') : t('windowMaximize', 'Maximize');
+        document.getElementById('maximize-btn').title = maximizeLabel;
+        document.getElementById('maximize-btn').setAttribute('aria-label', maximizeLabel);
     }
 }
 
@@ -236,6 +264,7 @@ ipcRenderer.on('navigation-controls-toggle', (_, enabled) => {
 document.addEventListener('DOMContentLoaded', () => {
     initializeIcons();
     updateNavigationState();
+    loadTranslations();
 
     // Request initial navigation controls state
     ipcRenderer.invoke('get-navigation-controls-enabled').then((enabled) => {

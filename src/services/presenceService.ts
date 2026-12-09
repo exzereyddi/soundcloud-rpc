@@ -22,11 +22,7 @@ export class PresenceService {
     private lastSentKey = '';
     private lastSentAt = 0;
 
-    constructor(
-        store: ElectronStore,
-        translationService: TranslationService,
-        logger?: (message: string) => void,
-    ) {
+    constructor(store: ElectronStore, translationService: TranslationService, logger?: (message: string) => void) {
         this.store = store;
         this.displayWhenIdling = store.get('displayWhenIdling', false) as boolean;
         this.displaySCSmallIcon = store.get('displaySCSmallIcon', false) as boolean;
@@ -53,6 +49,173 @@ export class PresenceService {
         }
     }
 
+    private parseTimeToMs(time: string): number {
+        if (!time) return 0;
+        const isNegative = time.trim().startsWith('-');
+        const raw = isNegative ? time.trim().slice(1) : time.trim();
+        const parts = raw.split(':').map((p) => Number(p));
+        // Support H:MM:SS or MM:SS
+        let seconds = 0;
+        for (const part of parts) {
+            seconds = seconds * 60 + (isNaN(part) ? 0 : part);
+        }
+        const ms = seconds * 1000;
+        return isNegative ? -ms : ms;
+    }
+
+    private sanitizeSingleLine(value: string, max = 120): string {
+        return String(value ?? '')
+            .replace(/[\r\n]+/g, ' ')
+            .trim()
+            .slice(0, max);
+    }
+
+    private renderTemplate(template: string, info: Record<string, string>): string {
+        const tpl = this.sanitizeSingleLine(template);
+        if (!tpl) return '';
+        return this.sanitizeSingleLine(
+            tpl
+                .replaceAll('{title}', info.title ?? '')
+                .replaceAll('{artist}', info.artist ?? '')
+                .replaceAll('{author}', info.artist ?? '')
+                .replaceAll('{elapsed}', info.elapsed ?? '')
+                .replaceAll('{duration}', info.duration ?? '')
+                .replaceAll('{url}', info.url ?? '')
+                .replaceAll('{volume}', info.volume ?? '')
+                .replace(/\s{2,}/g, ' '),
+            128,
+        );
+    }
+
+    /**
+     * Everything Discord will display for a track, computed once per state:
+     * shared between the actual RPC sender and the settings preview so the
+     * preview always shows exactly what Discord users will see.
+     */
+    buildDisplay(trackInfo: TrackInfo): {
+        details: string;
+        state: string;
+        largeImageKey?: string;
+        largeImageText?: string;
+        smallImageKey?: string;
+        smallImageText?: string;
+        buttons: Array<{ label: string; url: string }>;
+        startTimestamp?: number;
+        endTimestamp?: number;
+        progressType: 'bar' | 'text' | 'none';
+    } {
+        const normalizedTrack = normalizeTrackInfo(
+            trackInfo.title,
+            trackInfo.author,
+            this.store.get('trackParserEnabled', true) as boolean,
+        );
+        const hideTitles = !!this.store.get('rpcHideTitles', false);
+
+        let details: string;
+        let state: string;
+        if (hideTitles) {
+            details = this.translationService.translate('listeningToSoundcloud');
+            state = '';
+        } else {
+            const info = {
+                title: normalizedTrack.track,
+                artist: normalizedTrack.artist,
+                elapsed: trackInfo.elapsed,
+                duration: trackInfo.duration,
+                url: trackInfo.url,
+                volume:
+                    typeof trackInfo.volume === 'number' && trackInfo.volume >= 0
+                        ? `${Math.round(trackInfo.volume * 100)}%`
+                        : '',
+            };
+            
+            details =
+                this.renderTemplate(String(this.store.get('rpcDetailsTemplate', '')), info) || normalizedTrack.track;
+            state = this.renderTemplate(String(this.store.get('rpcStateTemplate', '')), info) || normalizedTrack.artist;
+            
+            // the parser couldn't split the page title and it already holds the artist:
+            // showing the artist as a second line would duplicate it — drop it
+            const norm = (s: string) => s.toLowerCase().replace(/\s+/g, ' ').trim();
+            if (state && !this.store.get('rpcStateTemplate') && norm(details).includes(norm(state))) {
+                state = '';
+            }
+        }
+
+        let progressType = String(this.store.get('rpcProgressType', 'bar')) as 'bar' | 'text' | 'none';
+        if (!['bar', 'text', 'none'].includes(progressType)) progressType = 'bar';
+
+        const elapsedMilliseconds = Math.max(0, this.parseTimeToMs(trackInfo.elapsed));
+        const parsedTotal = this.parseTimeToMs(trackInfo.duration);
+        const totalMilliseconds = parsedTotal < 0 ? elapsedMilliseconds + Math.abs(parsedTotal) : parsedTotal;
+
+        let startTimestamp: number | undefined;
+        let endTimestamp: number | undefined;
+        if (progressType === 'bar' && totalMilliseconds > 0) {
+            const now = Date.now();
+            startTimestamp = now - elapsedMilliseconds;
+            endTimestamp = startTimestamp + totalMilliseconds;
+            // Discord rejects the whole packet when timestamps are junk
+            if (!Number.isFinite(startTimestamp) || !Number.isFinite(endTimestamp) || endTimestamp <= startTimestamp) {
+                startTimestamp = now;
+                endTimestamp = now + totalMilliseconds;
+            }
+        }
+        if (progressType === 'text' && trackInfo.elapsed && trackInfo.duration) {
+            state = this.sanitizeSingleLine(
+                `${state} · ${trackInfo.elapsed} / ${trackInfo.duration.replace(/^-/, '')}`,
+                128,
+            );
+        }
+
+        // large image: full artwork / SoundCloud logo / nothing.
+        // (external https URLs don't render as RPC images -> the url mode is gone)
+        let imageType = String(this.store.get('rpcImageType', 'artwork'));
+        if (!['artwork', 'logo', 'none'].includes(imageType)) imageType = 'artwork';
+        let largeImageKey: string | undefined;
+        if (imageType === 'artwork' && trackInfo.artwork) {
+            largeImageKey = trackInfo.artwork.replace('50x50.', '500x500.');
+        } else if (imageType === 'logo') {
+            largeImageKey = 'soundcloud-logo';
+        }
+
+        const buttons: Array<{ label: string; url: string }> = [];
+        if (this.displayButtons) {
+            if (trackInfo.url) {
+                buttons.push({ label: this.translationService.translate('listenOnSoundcloud'), url: trackInfo.url });
+            }
+            const label = this.sanitizeSingleLine(String(this.store.get('rpcCustomButtonLabel', '')), 32);
+            const url = this.sanitizeSingleLine(String(this.store.get('rpcCustomButtonUrl', '')), 400);
+            if (label && /^https:\/\//.test(url) && buttons.length < 2) {
+                buttons.push({ label, url });
+            }
+        }
+
+        return {
+            details,
+            state,
+            largeImageKey,
+            // largeImageText intentionally NOT set: current Discord clients render
+            // it as a visible line, which duplicates the artist/state line
+            smallImageKey: this.displaySCSmallIcon ? 'soundcloud-logo' : undefined,
+            smallImageText: this.displaySCSmallIcon ? 'SoundCloud' : undefined,
+            buttons,
+            startTimestamp,
+            endTimestamp,
+            progressType,
+        };
+    }
+
+    /** Same display info for the settings preview ("what Discord will show"). */
+    getPreviewInfo(
+        trackInfo: TrackInfo,
+    ): (ReturnType<PresenceService['buildDisplay']> & { playing: true }) | { playing: false; idleLabel: string } {
+        if (trackInfo.isPlaying && trackInfo.title) {
+            return { playing: true, ...this.buildDisplay(trackInfo) };
+        }
+        const idle = this.sanitizeSingleLine(String(this.store.get('rpcIdleText', '')), 60);
+        return { playing: false, idleLabel: idle || this.translationService.translate('paused') };
+    }
+
     async updatePresence(trackInfo: TrackInfo): Promise<void> {
         try {
             if (!this.store.get('discordRichPresence')) {
@@ -66,52 +229,31 @@ export class PresenceService {
                     return;
                 }
 
-                // Discord IPC chokes on per-second activity pushes:
-                // only resend when the track or the playing state actually changes.
-                const dedupeKey = `${trackInfo.title}|${trackInfo.author}|${trackInfo.url}|${trackInfo.duration}`;
+                const display = this.buildDisplay(trackInfo);
+
+                // Discord IPC chokes on per-second activity pushes: resend only
+                // when the track or the rendered output actually changes.
+                // Volume is stripped from the key: dragging the volume slider must
+                // not break the throttle (updates still land within the window).
+                const volumeStr =
+                    typeof trackInfo.volume === 'number' && trackInfo.volume >= 0
+                        ? `${Math.round(trackInfo.volume * 100)}%`
+                        : '';
+                const stripVolume = (s: string) => (volumeStr ? s.split(volumeStr).join('{v}') : s);
+                const dedupeKey = [
+                    trackInfo.title,
+                    trackInfo.author,
+                    trackInfo.url,
+                    trackInfo.duration,
+                    stripVolume(display.details),
+                    stripVolume(display.state),
+                    display.largeImageKey,
+                ].join('|');
                 if (dedupeKey === this.lastSentKey && Date.now() - this.lastSentAt < 15000) {
                     return;
                 }
                 this.lastSentKey = dedupeKey;
                 this.lastSentAt = Date.now();
-
-                const normalizedTrack = normalizeTrackInfo(
-                    trackInfo.title,
-                    trackInfo.author,
-                    this.store.get('trackParserEnabled', true) as boolean,
-                );
-
-                const currentTrack = {
-                    author: normalizedTrack.artist,
-                    title: normalizedTrack.track,
-                    url: trackInfo.url,
-                };
-
-                const [elapsedTime, totalTime] = [trackInfo.elapsed, trackInfo.duration];
-                const artworkUrl = trackInfo.artwork;
-
-                const parseTimeToMs = (time: string): number => {
-                    if (!time) return 0;
-                    const isNegative = time.trim().startsWith('-');
-                    const raw = isNegative ? time.trim().slice(1) : time.trim();
-                    const parts = raw.split(':').map((p) => Number(p));
-                    // Support H:MM:SS or MM:SS
-                    let seconds = 0;
-                    for (const part of parts) {
-                        seconds = seconds * 60 + (isNaN(part) ? 0 : part);
-                    }
-                    const ms = seconds * 1000;
-                    return isNegative ? -ms : ms;
-                };
-
-                const elapsedMilliseconds = Math.max(0, parseTimeToMs(elapsedTime));
-                const parsedTotal = parseTimeToMs(totalTime);
-                const totalMilliseconds =
-                    parsedTotal < 0
-                        ? elapsedMilliseconds + Math.abs(parsedTotal) // total time = elapsed + remaining
-                        : parsedTotal;
-
-                if (totalMilliseconds <= 0) return;
 
                 if (!this.info.rpc.isConnected) {
                     if (await !this.info.rpc.login().catch(console.error)) {
@@ -119,43 +261,33 @@ export class PresenceService {
                     }
                 }
 
-                const now = Date.now();
-                let startTimestamp = now - elapsedMilliseconds;
-                let endTimestamp = startTimestamp + totalMilliseconds;
-                // Discord rejects the whole packet when timestamps are junk
-                if (!Number.isFinite(startTimestamp) || !Number.isFinite(endTimestamp) || endTimestamp <= startTimestamp) {
-                    startTimestamp = now;
-                    endTimestamp = now + totalMilliseconds;
-                }
+                // last-line defense: the two activity lines must never print the same text,
+                // whatever the page title/parser/template produced
+                const finalDetails = this.shortenString(display.details);
+                let finalState = this.shortenString(display.state);
+                const similar = (a: string, b: string) => {
+                    const n = (s: string) => s.toLowerCase().replace(/\s+/g, ' ').trim();
+                    return !!a && !!b && (n(a) === n(b) || n(a).includes(n(b)));
+                };
+                if (similar(finalDetails, finalState)) finalState = '';
 
                 const activity: SetActivity = {
                     type: ActivityType.Listening,
-                    details: `${this.shortenString(currentTrack.title)}${currentTrack.title.length < 2 ? '⠀⠀' : ''}`,
-                    state: `${this.shortenString(currentTrack.author)}${currentTrack.author.length < 2 ? '⠀⠀' : ''}`,
-                    startTimestamp,
-                    endTimestamp,
+                    details: `${finalDetails}${finalDetails.length < 2 ? '⠀⠀' : ''}`,
+                    state: `${finalState}${finalState.length < 2 ? '⠀⠀' : ''}`,
                     instance: false,
                 };
-
-                const largeKey = artworkUrl ? artworkUrl.replace('50x50.', '500x500.') : '';
-                if (largeKey) activity.largeImageKey = largeKey;
-                if (this.displaySCSmallIcon) {
-                    activity.smallImageKey = 'soundcloud-logo';
-                    activity.smallImageText = 'SoundCloud';
+                if (display.startTimestamp && display.endTimestamp) {
+                    activity.startTimestamp = display.startTimestamp;
+                    activity.endTimestamp = display.endTimestamp;
                 }
+                if (display.largeImageKey) activity.largeImageKey = display.largeImageKey;
+                if (display.largeImageText) activity.largeImageText = display.largeImageText;
+                if (display.smallImageKey) activity.smallImageKey = display.smallImageKey;
+                if (display.smallImageText) activity.smallImageText = display.smallImageText;
+                if (display.buttons.length) activity.buttons = display.buttons;
 
-                if (this.displayButtons && currentTrack.url) {
-                    activity.buttons = [
-                        {
-                            label: this.translationService.translate('listenOnSoundcloud'),
-                            url: currentTrack.url,
-                        },
-                    ];
-                }
-
-                this.log(
-                    `rpc send: ${JSON.stringify(activity).slice(0, 600)}`,
-                );
+                this.log(`rpc send: ${JSON.stringify(activity).slice(0, 600)}`);
                 try {
                     const maybePromise = this.info.rpc.user?.setActivity(activity);
                     if (maybePromise && typeof (maybePromise as any).catch === 'function') {
@@ -169,11 +301,14 @@ export class PresenceService {
             } else if (this.displayWhenIdling && this.store.get('discordRichPresence')) {
                 this.lastSentKey = '';
                 this.lastSentAt = 0;
+                const idle = this.sanitizeSingleLine(String(this.store.get('rpcIdleText', '')), 60);
+                const pausedLabel = idle || this.translationService.translate('paused');
+                
                 this.info.rpc.user?.setActivity({
-                    details: 'Listening to SoundCloud',
-                    state: 'Paused',
+                    details: this.translationService.translate('listeningToSoundcloud'),
+                    state: pausedLabel,
                     largeImageKey: 'idling',
-                    largeImageText: 'Paused',
+                    largeImageText: pausedLabel,
                     smallImageKey: 'soundcloud-logo',
                     smallImageText: 'SoundCloud',
                     instance: false,

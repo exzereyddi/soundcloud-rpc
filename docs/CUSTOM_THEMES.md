@@ -54,9 +54,13 @@ body {
 
 Themes are stored in your user data directory:
 
-- **Windows**: `%APPDATA%\soundcloud-rpc\themes\`
+- **Windows (installed)**: `%APPDATA%\soundcloud-rpc\themes\`
+- **Windows (portable build)**: `Data\themes\` next to the `.exe`
 - **macOS**: `~/Library/Application Support/soundcloud-rpc/themes/`
 - **Linux**: `~/.config/soundcloud-rpc/themes/`
+
+The easiest way to get there is the "Open Themes Folder" button in the settings — it always opens the right location,
+including portable builds.
 
 ## Troubleshooting
 
@@ -112,8 +116,8 @@ Add custom animations:
 ## Contributing Themes
 
 Feel free to share themes you've created — if you'd like your theme included in the project, open a pull request adding
-your `.css` file under the `themes/` folder (or send it in an issue/attachment). I'll review submissions and merge
-themes that are well-made and follow the guidelines above.
+your `.css` file under the `assets/themes/` folder (or send it in an issue/attachment). I'll review submissions and
+merge themes that are well-made and follow the guidelines above.
 
 Guidelines for contribution:
 

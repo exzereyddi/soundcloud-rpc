@@ -875,19 +875,6 @@ export class SettingsManager {
                 </div>
                 <div class="description" data-i18n="languageDescription">${this.translationService.translate('languageDescription')}</div>
                 <div class="setting-item">
-                    <span data-i18n="scrollResume">${this.translationService.translate('scrollResume')}</span>
-                    <label class="toggle">
-                        <input type="checkbox" id="scrollResumeEnabled" ${this.store.get('scrollResumeEnabled', true) ? 'checked' : ''}>
-                        <span class="slider"></span>
-                    </label>
-                </div>
-                <div class="description" data-i18n="scrollResumeDescription">${this.translationService.translate('scrollResumeDescription')}</div>
-                <div class="setting-item">
-                    <span data-i18n="scrollResumeExclude">${this.translationService.translate('scrollResumeExclude')}</span>
-                    <input type="text" class="textInput" id="scrollResumeExclude" value="${this.store.get('scrollResumeExclude', '')}" style="width: 220px">
-                </div>
-                <div class="description" data-i18n="scrollResumeExcludeDescription">${this.translationService.translate('scrollResumeExcludeDescription')}</div>
-                <div class="setting-item">
                     <span data-i18n="minimizeToTray">${this.translationService.translate('minimizeToTray')}</span>
                     <label class="toggle">
                         <input type="checkbox" id="minimizeToTray" ${this.store.get('minimizeToTray', true) ? 'checked' : ''}>
@@ -932,8 +919,55 @@ export class SettingsManager {
             </div>
 
             <div class="setting-group">
-                <h2>
-                    Session &amp; Network
+                <h2 data-i18n="cache">${this.translationService.translate('cache')}</h2>
+                <div class="setting-item">
+                    <span data-i18n="cacheAudio">${this.translationService.translate('cacheAudio')}</span>
+                    <label class="toggle">
+                        <input type="checkbox" id="cacheAudioEnabled" ${this.store.get('cacheAudioEnabled', true) ? 'checked' : ''}>
+                        <span class="slider"></span>
+                    </label>
+                </div>
+                <div class="description" data-i18n="cacheAudioDescription">${this.translationService.translate('cacheAudioDescription')}</div>
+                <div class="setting-item">
+                    <span data-i18n="cacheArt">${this.translationService.translate('cacheArt')}</span>
+                    <label class="toggle">
+                        <input type="checkbox" id="cacheArtEnabled" ${this.store.get('cacheArtEnabled', true) ? 'checked' : ''}>
+                        <span class="slider"></span>
+                    </label>
+                </div>
+                <div class="description" data-i18n="cacheArtDescription">${this.translationService.translate('cacheArtDescription')}</div>
+                <div class="setting-item">
+                    <span data-i18n="playedMark">${this.translationService.translate('playedMark')}</span>
+                    <label class="toggle">
+                        <input type="checkbox" id="playedMarkEnabled" ${this.store.get('playedMarkEnabled', true) ? 'checked' : ''}>
+                        <span class="slider"></span>
+                    </label>
+                </div>
+                <div class="description" data-i18n="playedMarkDescription">${this.translationService.translate('playedMarkDescription')}</div>
+                <div class="setting-item">
+                    <span data-i18n="cacheLimit">${this.translationService.translate('cacheLimit')}</span>
+                    <input type="number" class="textInput" id="cacheMaxMB" min="50" max="51200" value="${this.store.get('cacheMaxMB', 2048)}" style="width: 90px">
+                </div>
+                <div class="description" data-i18n="cacheLimitDescription">${this.translationService.translate('cacheLimitDescription')}</div>
+                <div class="setting-item">
+                    <span><span data-i18n="cacheSize">${this.translationService.translate('cacheSize')}</span>: <span id="cacheSizeValue">…</span></span>
+                    <button class="button" id="clearCacheBtn" data-i18n="clearCache">${this.translationService.translate('clearCache')}</button>
+                </div>
+                <div class="setting-item">
+                    <span data-i18n="cacheApiTtl">${this.translationService.translate('cacheApiTtl')}</span>
+                    <input type="number" class="textInput" id="cacheApiTtl" min="5" max="10080" value="${this.store.get('cacheApiTtl', 60)}" style="width: 80px">
+                </div>
+                <div class="description" data-i18n="cacheApiTtlDescription">${this.translationService.translate('cacheApiTtlDescription')}</div>
+                <div class="setting-item">
+                    <span data-i18n="cacheContents">${this.translationService.translate('cacheContents')}</span>
+                    <button class="button" id="showCacheContentsBtn" data-i18n="cacheContents">${this.translationService.translate('cacheContents')}</button>
+                </div>
+                <div id="cacheContentsBox" style="display:none;max-height:220px;overflow-y:auto;background:var(--bg-secondary, #1e1e1e);border-radius:8px;padding:10px;font-size:11px;line-height:1.6;margin-top:6px"></div>
+            </div>
+
+            <div class="setting-group">
+                <h2 data-i18n="sessionAndNetwork">
+                    ${this.translationService.translate('sessionAndNetwork')}
                     <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24">
                         <path d="M12 2C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2zm-1 17.93c-3.95-.49-7-3.85-7-7.93 0-.62.08-1.21.21-1.79L9 15v1c0 1.1.9 2 2 2v1.93zm6.9-2.54c-.26-.81-1-1.39-1.9-1.39h-1v-3c0-.55-.45-1-1-1H8v-2h2c.55 0 1-.45 1-1V7h2c1.1 0 2-.9 2-2v-.41c2.93 1.19 5 4.06 5 7.41 0 2.08-.8 3.97-2.1 5.39z"/>
                     </svg>
@@ -959,6 +993,42 @@ export class SettingsManager {
                     <input type="text" class="textInput" id="lanApiPort" value="${this.store.get('lanApiPort', '7345')}" style="width: 90px">
                 </div>
                 <div class="description" data-i18n="lanApiDescription">${this.translationService.translate('lanApiDescription')}</div>
+            </div>
+
+            <div class="setting-group">
+                <h2 data-i18n="playlists">${this.translationService.translate('playlists')}</h2>
+                <div class="setting-item">
+                    <span data-i18n="exportLikes">${this.translationService.translate('exportLikes')}</span>
+                    <button class="button" id="exportLikesBtn" data-i18n="exportLikes">${this.translationService.translate('exportLikes')}</button>
+                </div>
+                <div class="setting-item">
+                    <span data-i18n="exportPlaylists">${this.translationService.translate('exportPlaylists')}</span>
+                    <button class="button" id="exportPlaylistsBtn" data-i18n="exportPlaylists">${this.translationService.translate('exportPlaylists')}</button>
+                </div>
+                <div class="setting-item">
+                    <span data-i18n="exportSelectedPlaylist">${this.translationService.translate('exportSelectedPlaylist')}</span>
+                    <div>
+                        <select id="accountPlaylistSelector" class="theme-selector" style="min-width: 150px; max-width: 190px">
+                            <option value="">…</option>
+                        </select>
+                        <button class="button" id="refreshPlaylistsBtn" data-i18n="refreshPlaylists">${this.translationService.translate('refreshPlaylists')}</button>
+                        <button class="button" id="exportSelectedPlaylistBtn" data-i18n="exportSelectedPlaylist">${this.translationService.translate('exportSelectedPlaylist')}</button>
+                    </div>
+                </div>
+                <div class="setting-item">
+                    <span data-i18n="importPlaylist">${this.translationService.translate('importPlaylist')}</span>
+                    <div>
+                        <input type="text" class="textInput" id="playlistName" placeholder="${this.translationService.translate('playlistNamePlaceholder')}" data-i18n-placeholder="playlistNamePlaceholder" style="width: 160px">
+                        <button class="button" id="importPlaylistBtn" data-i18n="importPlaylist">${this.translationService.translate('importPlaylist')}</button>
+                    </div>
+                </div>
+                <div class="description" data-i18n="playlistsDescription">${this.translationService.translate('playlistsDescription')}</div>
+                <div class="setting-item">
+                    <span data-i18n="previewImport">${this.translationService.translate('previewImport')}</span>
+                    <button class="button" id="previewImportBtn" data-i18n="previewImport">${this.translationService.translate('previewImport')}</button>
+                </div>
+                <div id="playlistStatus" class="description"></div>
+                <div id="playlistPreview" style="display:none;max-height:180px;overflow-y:auto;background:var(--bg-secondary, #1e1e1e);border-radius:8px;padding:10px;font-size:12px;line-height:1.7"></div>
             </div>
 
             <div class="setting-group">
@@ -1195,6 +1265,76 @@ export class SettingsManager {
                 </div>
                 <div class="description" data-i18n="useArtistInStatusLineDescription">${this.translationService.translate('useArtistInStatusLineDescription')}</div>
                 <div class="setting-item">
+                    <span data-i18n="rpcHideTitles">${this.translationService.translate('rpcHideTitles')}</span>
+                    <label class="toggle">
+                        <input type="checkbox" id="rpcHideTitles" ${this.store.get('rpcHideTitles', false) ? 'checked' : ''}>
+                        <span class="slider"></span>
+                    </label>
+                </div>
+                <div class="description" data-i18n="rpcHideTitlesDescription">${this.translationService.translate('rpcHideTitlesDescription')}</div>
+                <div class="setting-item">
+                    <span data-i18n="rpcTemplateDetails">${this.translationService.translate('rpcTemplateDetails')}</span>
+                    <select id="rpcDetailsPreset" class="theme-selector" style="min-width: 200px">
+                        <option value="default" data-template="" data-i18n="rpcOptDefault">${this.translationService.translate('rpcOptDefault')}</option>
+                        <option value="artist" data-template="{artist}" data-i18n="rpcOptArtist">${this.translationService.translate('rpcOptArtist')}</option>
+                        <option value="artistTitle" data-template="{artist} — {title}" data-i18n="rpcOptArtistTitle">${this.translationService.translate('rpcOptArtistTitle')}</option>
+                        <option value="titleArtist" data-template="{title} — {artist}" data-i18n="rpcOptTitleArtist">${this.translationService.translate('rpcOptTitleArtist')}</option>
+                        <option value="elapsed" data-template="{elapsed}" data-i18n="rpcOptElapsed">${this.translationService.translate('rpcOptElapsed')}</option>
+                        <option value="elapsedDuration" data-template="{elapsed} / {duration}" data-i18n="rpcOptElapsedDuration">${this.translationService.translate('rpcOptElapsedDuration')}</option>
+                        <option value="volume" data-template="🔊 {volume}" data-i18n="rpcOptVolume">${this.translationService.translate('rpcOptVolume')}</option>
+                        <option value="custom" data-i18n="rpcOptCustom">${this.translationService.translate('rpcOptCustom')}</option>
+                    </select>
+                </div>
+                <div class="setting-item" id="rpcDetailsTemplateWrap" style="display:none">
+                    <span></span>
+                    <input type="text" class="textInput" id="rpcDetailsTemplate" value="${String(this.store.get('rpcDetailsTemplate', '')).replace(/"/g, '&quot;')}" placeholder="{title}" style="width: 230px">
+                </div>
+                <div class="setting-item">
+                    <span data-i18n="rpcTemplateState">${this.translationService.translate('rpcTemplateState')}</span>
+                    <select id="rpcStatePreset" class="theme-selector" style="min-width: 200px">
+                        <option value="default" data-template="" data-i18n="rpcOptDefault">${this.translationService.translate('rpcOptDefault')}</option>
+                        <option value="artist" data-template="{artist}" data-i18n="rpcOptArtist">${this.translationService.translate('rpcOptArtist')}</option>
+                        <option value="artistTitle" data-template="{artist} — {title}" data-i18n="rpcOptArtistTitle">${this.translationService.translate('rpcOptArtistTitle')}</option>
+                        <option value="titleArtist" data-template="{title} — {artist}" data-i18n="rpcOptTitleArtist">${this.translationService.translate('rpcOptTitleArtist')}</option>
+                        <option value="elapsed" data-template="{elapsed}" data-i18n="rpcOptElapsed">${this.translationService.translate('rpcOptElapsed')}</option>
+                        <option value="elapsedDuration" data-template="{elapsed} / {duration}" data-i18n="rpcOptElapsedDuration">${this.translationService.translate('rpcOptElapsedDuration')}</option>
+                        <option value="volume" data-template="🔊 {volume}" data-i18n="rpcOptVolume">${this.translationService.translate('rpcOptVolume')}</option>
+                        <option value="custom" data-i18n="rpcOptCustom">${this.translationService.translate('rpcOptCustom')}</option>
+                    </select>
+                </div>
+                <div class="setting-item" id="rpcStateTemplateWrap" style="display:none">
+                    <span></span>
+                    <input type="text" class="textInput" id="rpcStateTemplate" value="${String(this.store.get('rpcStateTemplate', '')).replace(/"/g, '&quot;')}" placeholder="{artist}" style="width: 230px">
+                </div>
+                <div class="description" data-i18n="rpcTemplateDescription">${this.translationService.translate('rpcTemplateDescription')}</div>
+                <div class="setting-item">
+                    <span data-i18n="rpcProgress">${this.translationService.translate('rpcProgress')}</span>
+                    <select id="rpcProgressType" class="theme-selector">
+                        <option value="bar" ${this.store.get('rpcProgressType', 'bar') === 'bar' ? 'selected' : ''}>${this.translationService.translate('rpcProgressBar')}</option>
+                        <option value="text" ${this.store.get('rpcProgressType', 'bar') === 'text' ? 'selected' : ''}>${this.translationService.translate('rpcProgressText')}</option>
+                        <option value="none" ${this.store.get('rpcProgressType', 'bar') === 'none' ? 'selected' : ''}>${this.translationService.translate('rpcProgressNone')}</option>
+                    </select>
+                </div>
+                <div class="setting-item">
+                    <span data-i18n="rpcImage">${this.translationService.translate('rpcImage')}</span>
+                    <select id="rpcImageType" class="theme-selector">
+                        <option value="artwork" ${this.store.get('rpcImageType', 'artwork') === 'artwork' ? 'selected' : ''}>${this.translationService.translate('rpcImageArtwork')}</option>
+                        <option value="logo" ${this.store.get('rpcImageType', 'artwork') === 'logo' ? 'selected' : ''}>${this.translationService.translate('rpcImageLogo')}</option>
+                        <option value="none" ${this.store.get('rpcImageType', 'artwork') === 'none' ? 'selected' : ''}>${this.translationService.translate('rpcImageNone')}</option>
+                    </select>
+                </div>
+                <div class="setting-item">
+                    <span data-i18n="rpcCustomButton">${this.translationService.translate('rpcCustomButton')}</span>
+                    <div>
+                        <input type="text" class="textInput" id="rpcCustomButtonLabel" value="${String(this.store.get('rpcCustomButtonLabel', '')).replace(/"/g, '&quot;')}" placeholder="${this.translationService.translate('rpcCustomButtonLabelPlaceholder')}" data-i18n-placeholder="rpcCustomButtonLabelPlaceholder" style="width: 120px">
+                        <input type="text" class="textInput" id="rpcCustomButtonUrl" value="${String(this.store.get('rpcCustomButtonUrl', '')).replace(/"/g, '&quot;')}" placeholder="${this.translationService.translate('rpcCustomButtonUrlPlaceholder')}" data-i18n-placeholder="rpcCustomButtonUrlPlaceholder" style="width: 210px">
+                    </div>
+                </div>
+                <div class="setting-item">
+                    <span data-i18n="rpcIdle">${this.translationService.translate('rpcIdle')}</span>
+                    <input type="text" class="textInput" id="rpcIdleText" value="${String(this.store.get('rpcIdleText', '')).replace(/"/g, '&quot;')}" placeholder="${this.translationService.translate('rpcIdleTextPlaceholder')}" data-i18n-placeholder="rpcIdleTextPlaceholder" style="width: 230px">
+                </div>
+                <div class="setting-item">
                     <span data-i18n="enableRichPresencePreview">${this.translationService.translate('enableRichPresencePreview')}</span>
                     <label class="toggle">
                         <input type="checkbox" id="richPresencePreviewEnabled" ${
@@ -1262,6 +1402,27 @@ export class SettingsManager {
 
             <div class="setting-group">
                 <button class="button" id="applyChanges" data-i18n="applyChanges">${this.translationService.translate('applyChanges')}</button>
+            </div>
+
+            <div class="setting-group">
+                <h2 data-i18n="resetAllSettings">${this.translationService.translate('resetAllSettings')}</h2>
+                <div class="setting-item">
+                    <span data-i18n="resetCache">${this.translationService.translate('resetCache')}</span>
+                    <button class="button" id="resetCacheBtn" data-i18n="reset">${this.translationService.translate('reset')}</button>
+                </div>
+                <div class="setting-item">
+                    <span data-i18n="resetRpc">${this.translationService.translate('resetRpc')}</span>
+                    <button class="button" id="resetRpcBtn" data-i18n="reset">${this.translationService.translate('reset')}</button>
+                </div>
+                <div class="setting-item">
+                    <span data-i18n="resetScroll">${this.translationService.translate('resetScroll')}</span>
+                    <button class="button" id="resetScrollBtn" data-i18n="reset">${this.translationService.translate('reset')}</button>
+                </div>
+                <div class="setting-item">
+                    <span data-i18n="resetAllSettings">${this.translationService.translate('resetAllSettings')}</span>
+                    <button class="button" id="resetAllBtn" style="background:#a83232" data-i18n="resetAllSettings">${this.translationService.translate('resetAllSettings')}</button>
+                </div>
+                <div class="description" data-i18n="resetAllDescription">${this.translationService.translate('resetAllDescription')}</div>
             </div>
         </div>
         <script>
@@ -1337,7 +1498,8 @@ selector.appendChild(option);
                     list.innerHTML = '';
 
                     if (!plugins || plugins.length === 0) {
-                        list.innerHTML = '<div class="no-plugins" data-i18n="noPluginsFound">No plugins found</div>';
+                        const emptyText = (window.__t && window.__t.noPluginsFound) || 'No plugins found';
+                        list.innerHTML = '<div class="no-plugins" data-i18n="noPluginsFound">' + emptyText + '</div>';
                         return;
                     }
 
@@ -1432,6 +1594,9 @@ selector.appendChild(option);
                 loadCustomThemes();
                 loadPlugins();
                 loadAccounts();
+                loadCacheSize();
+                // auto-load the account playlists once on panel open (silent on errors)
+                loadAccountPlaylists(true);
             });
 
             // account manager event listeners
@@ -1554,11 +1719,305 @@ selector.appendChild(option);
             document.getElementById('appLanguage')?.addEventListener('change', (e) => {
                 ipcRenderer.send('setting-changed', { key: 'appLanguage', value: e.target.value });
             });
-            document.getElementById('scrollResumeEnabled')?.addEventListener('change', (e) => {
-                ipcRenderer.send('setting-changed', { key: 'scrollResumeEnabled', value: e.target.checked });
+
+            document.getElementById('cacheAudioEnabled')?.addEventListener('change', (e) => {
+                ipcRenderer.send('setting-changed', { key: 'cacheAudioEnabled', value: e.target.checked });
             });
-            document.getElementById('scrollResumeExclude')?.addEventListener('change', (e) => {
-                ipcRenderer.send('setting-changed', { key: 'scrollResumeExclude', value: e.target.value });
+
+            document.getElementById('cacheArtEnabled')?.addEventListener('change', (e) => {
+                ipcRenderer.send('setting-changed', { key: 'cacheArtEnabled', value: e.target.checked });
+            });
+
+            document.getElementById('playedMarkEnabled')?.addEventListener('change', (e) => {
+                ipcRenderer.send('setting-changed', { key: 'playedMarkEnabled', value: e.target.checked });
+            });
+
+            document.getElementById('cacheMaxMB')?.addEventListener('change', (e) => {
+                ipcRenderer.send('setting-changed', { key: 'cacheMaxMB', value: e.target.value });
+            });
+
+            async function loadCacheSize() {
+                try {
+                    const bytes = await ipcRenderer.invoke('get-cache-size');
+                    const el = document.getElementById('cacheSizeValue');
+                    if (el && typeof bytes === 'number') {
+                        el.textContent =
+                            bytes >= 1048576 ? (bytes / 1048576).toFixed(1) + ' MB' : Math.round(bytes / 1024) + ' KB';
+                    }
+                } catch (error) {
+                    console.error('Failed to load cache size:', error);
+                }
+            }
+
+            const clearCacheBtn = document.getElementById('clearCacheBtn');
+            if (clearCacheBtn) {
+                clearCacheBtn.addEventListener('click', async () => {
+                    clearCacheBtn.disabled = true;
+                    const originalText = clearCacheBtn.textContent;
+                    try {
+                        await ipcRenderer.invoke('cache-clear-all');
+                        const done = (window.__t && window.__t.cacheCleared) || 'Cache cleared';
+                        clearCacheBtn.textContent = done;
+                        setTimeout(() => { clearCacheBtn.textContent = originalText; }, 2000);
+                    } finally {
+                        clearCacheBtn.disabled = false;
+                        loadCacheSize();
+                    }
+                });
+            }
+
+            // --- discord rpc customization ---
+            document.getElementById('rpcHideTitles')?.addEventListener('change', (e) => {
+                ipcRenderer.send('setting-changed', { key: 'rpcHideTitles', value: e.target.checked });
+            });
+            ['rpcDetailsTemplate', 'rpcStateTemplate', 'rpcIdleText', 'rpcCustomButtonLabel', 'rpcCustomButtonUrl'].forEach((id) => {
+                document.getElementById(id)?.addEventListener('change', (e) => {
+                    ipcRenderer.send('setting-changed', { key: id, value: e.target.value });
+                });
+            });
+
+            // preset combos write the template string; "Custom…" reveals the manual input
+            function setupTemplatePreset(selectId, inputId) {
+                const sel = document.getElementById(selectId);
+                const input = document.getElementById(inputId);
+                const wrap = document.getElementById(inputId + 'Wrap');
+                if (!sel || !input || !wrap) return;
+                const current = String(input.value || '');
+                const matched = Array.from(sel.options).find(
+                    (o) => o.getAttribute('data-template') === current,
+                );
+                if (matched && matched.value !== 'custom') {
+                    sel.value = matched.value;
+                    wrap.style.display = 'none';
+                } else {
+                    sel.value = 'custom';
+                    wrap.style.display = 'flex';
+                }
+                sel.addEventListener('change', () => {
+                    const opt = sel.selectedOptions[0];
+                    if (!opt || opt.value === 'custom') {
+                        wrap.style.display = 'flex';
+                        return;
+                    }
+                    wrap.style.display = 'none';
+                    // the "default" preset stores an empty template -> engine falls back
+                    const tpl = opt.getAttribute('data-template') || '';
+                    input.value = tpl;
+                    ipcRenderer.send('setting-changed', { key: inputId, value: tpl });
+                });
+            }
+            setupTemplatePreset('rpcDetailsPreset', 'rpcDetailsTemplate');
+            setupTemplatePreset('rpcStatePreset', 'rpcStateTemplate');
+            document.getElementById('rpcProgressType')?.addEventListener('change', (e) => {
+                ipcRenderer.send('setting-changed', { key: 'rpcProgressType', value: e.target.value });
+            });
+            document.getElementById('rpcImageType')?.addEventListener('change', (e) => {
+                ipcRenderer.send('setting-changed', { key: 'rpcImageType', value: e.target.value });
+            });
+            document.getElementById('cacheApiTtl')?.addEventListener('change', (e) => {
+                ipcRenderer.send('setting-changed', { key: 'cacheApiTtl', value: e.target.value });
+            });
+
+            // --- cache contents viewer ---
+            function fmtCacheDate(ms) {
+                const d = new Date(ms);
+                const pz = (n) => String(n).padStart(2, '0');
+                return pz(d.getDate()) + '.' + pz(d.getMonth() + 1) + '.' + d.getFullYear() + ' ' + pz(d.getHours()) + ':' + pz(d.getMinutes());
+            }
+            document.getElementById('showCacheContentsBtn')?.addEventListener('click', async () => {
+                const box = document.getElementById('cacheContentsBox');
+                const btn = document.getElementById('showCacheContentsBtn');
+                if (!box || !btn) return;
+                if (box.style.display === 'block') {
+                    box.style.display = 'none';
+                    btn.textContent = tr('cacheContents', 'Show cache contents');
+                    return;
+                }
+                box.textContent = '…';
+                box.style.display = 'block';
+                btn.textContent = tr('cacheContentsHide', 'Hide cache contents');
+                try {
+                    const data = await ipcRenderer.invoke('get-cache-contents');
+                    if (!data) {
+                        box.innerHTML = '<div>' + escapeHtml(tr('cacheContentsEmpty', 'Cache is empty so far')) + '</div>';
+                        return;
+                    }
+                    const fmtMB = data.bytes >= 1048576 ? (data.bytes / 1048576).toFixed(1) + ' MB' : Math.round(data.bytes / 1024) + ' KB';
+                    let html =
+                        '<div style="opacity:.7;margin-bottom:8px">mp3: <b>' + data.counts.audio + '</b> · hls: <b>' +
+                        data.counts.hls + '</b> · art: <b>' + data.counts.art + '</b> · pages: <b>' + data.counts.api +
+                        '</b> · ' + escapeHtml(tr('cacheSize', 'Used')) + ': <b>' + fmtMB + '</b></div>';
+                    if (!data.entries.length) {
+                        html += '<div>' + escapeHtml(tr('cacheContentsEmpty', 'Cache is empty so far')) + '</div>';
+                    } else {
+                        ['mp3', 'hls'].forEach((kind) => {
+                            const list = data.entries.filter((e) => e.kind === kind);
+                            if (!list.length) return;
+                            html += '<div style="margin:10px 0 3px;opacity:.55;text-transform:uppercase;letter-spacing:.06em">' + kind + ' (' + list.length + ')</div>';
+                            html += list
+                                .map(
+                                    (e) =>
+                                        '<div style="display:flex;justify-content:space-between;gap:8px" title="' +
+                                        escapeHtml(e.urn) + '"><span>' + escapeHtml(e.urn.replace('soundcloud:tracks:', '#')) +
+                                        '</span><span style="opacity:.5">' + fmtCacheDate(e.savedAt) + '</span></div>',
+                                )
+                                .join('');
+                        });
+                    }
+                    box.innerHTML = html;
+                } catch (error) {
+                    box.textContent = String(error);
+                }
+            });
+
+            // --- settings resets ---
+            ['resetCacheBtn', 'resetRpcBtn', 'resetScrollBtn'].forEach((id) => {
+                document.getElementById(id)?.addEventListener('click', () => {
+                    const section = id.replace('reset', '').replace('Btn', '').toLowerCase();
+                    ipcRenderer.send('reset-settings-section', section);
+                });
+            });
+            document.getElementById('resetAllBtn')?.addEventListener('click', () => {
+                if (!window.confirm(tr('resetConfirm', 'Sure? Wipes ALL settings and relaunches the app'))) return;
+                ipcRenderer.send('reset-all-settings');
+            });
+
+            // --- playlist export/import ---
+            function escapeHtml(s) {
+                return String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+            }
+            function tr(key, fallback) {
+                return (window.__t && window.__t[key]) || fallback;
+            }
+            function setPlaylistStatus(text, isError) {
+                const el = document.getElementById('playlistStatus');
+                if (el) {
+                    el.textContent = text || '';
+                    el.style.color = isError ? '#ff7a59' : '';
+                }
+            }
+            async function runPlaylistAction(btnId, action, arg) {
+                const btn = document.getElementById(btnId);
+                if (!btn) return null;
+                btn.disabled = true;
+                try {
+                    return await ipcRenderer.invoke(action, arg);
+                } finally {
+                    btn.disabled = false;
+                }
+            }
+
+            document.getElementById('exportLikesBtn')?.addEventListener('click', async () => {
+                setPlaylistStatus('…');
+                const res = await runPlaylistAction('exportLikesBtn', 'export-likes');
+                if (!res || res.canceled) { setPlaylistStatus(''); return; }
+                if (res.ok) {
+                    setPlaylistStatus(tr('exportDone', 'Saved') + ': ' + res.count + ' — ' + res.file);
+                } else {
+                    setPlaylistStatus(tr('exportFailed', 'Export failed') + (res.error ? ': ' + res.error : ''), true);
+                }
+            });
+
+            document.getElementById('exportPlaylistsBtn')?.addEventListener('click', async () => {
+                setPlaylistStatus('…');
+                const res = await runPlaylistAction('exportPlaylistsBtn', 'export-playlists');
+                if (!res || res.canceled) { setPlaylistStatus(''); return; }
+                if (res.ok) {
+                    setPlaylistStatus(tr('exportDone', 'Saved') + ': ' + res.playlists + ' / ' + res.count + ' — ' + res.file);
+                } else {
+                    setPlaylistStatus(tr('exportFailed', 'Export failed') + (res.error ? ': ' + res.error : ''), true);
+                }
+            });
+
+            async function loadAccountPlaylists(silent) {
+                const sel = document.getElementById('accountPlaylistSelector');
+                if (!sel) return;
+                sel.innerHTML = '<option value="">…</option>';
+                try {
+                    const res = await ipcRenderer.invoke('get-playlists');
+                    if (!res || !res.ok) {
+                        if (!silent) {
+                            setPlaylistStatus(
+                                tr('exportFailed', 'Export failed') + (res && res.error ? ': ' + res.error : ''),
+                                true,
+                            );
+                        }
+                        return;
+                    }
+                    if (!res.playlists.length) {
+                        if (!silent) {
+                            setPlaylistStatus(tr('playlistsEmpty', 'No playlists found on this account'), true);
+                        }
+                        return;
+                    }
+                    res.playlists.forEach((pl) => {
+                        const o = document.createElement('option');
+                        o.value = pl.id;
+                        o.textContent = pl.title + ' (' + pl.trackCount + ')';
+                        sel.appendChild(o);
+                    });
+                } catch (error) {
+                    console.error('Failed to load playlists:', error);
+                }
+            }
+            document.getElementById('refreshPlaylistsBtn')?.addEventListener('click', () => loadAccountPlaylists(false));
+
+            document.getElementById('exportSelectedPlaylistBtn')?.addEventListener('click', async () => {
+                const sel = document.getElementById('accountPlaylistSelector');
+                const id = sel ? parseInt(sel.value, 10) : 0;
+                if (!id) {
+                    setPlaylistStatus(tr('exportSelectedPlaylist', 'Export selected playlist') + '…', true);
+                    return;
+                }
+                setPlaylistStatus('…');
+                const res = await runPlaylistAction('exportSelectedPlaylistBtn', 'export-playlist', id);
+                if (!res || res.canceled) { setPlaylistStatus(''); return; }
+                if (res.ok) {
+                    setPlaylistStatus(tr('exportDone', 'Saved') + ': ' + res.title + ' (' + res.count + ') — ' + res.file);
+                } else {
+                    setPlaylistStatus(tr('exportFailed', 'Export failed') + (res.error ? ': ' + res.error : ''), true);
+                }
+            });
+
+            document.getElementById('previewImportBtn')?.addEventListener('click', async () => {
+                setPlaylistStatus('…');
+                const res = await runPlaylistAction('previewImportBtn', 'import-preview');
+                if (!res || res.canceled) { setPlaylistStatus(''); return; }
+                const box = document.getElementById('playlistPreview');
+                if (!box) return;
+                if (!res.ok) {
+                    setPlaylistStatus(tr('importFailed', 'Import failed') + (res.error ? ': ' + res.error : ''), true);
+                    box.style.display = 'none';
+                    return;
+                }
+                const lines = (res.sample || []).map((t, i) => (i + 1) + '. ' + escapeHtml(t.author) + ' — ' + escapeHtml(t.title));
+                if (res.count > (res.sample || []).length) {
+                    lines.push('… +' + (res.count - (res.sample || []).length));
+                }
+                box.innerHTML = lines.join('<br>');
+                box.style.display = 'block';
+                setPlaylistStatus(res.count + ' ' + tr('previewImport', 'tracks'));
+            });
+
+            document.getElementById('importPlaylistBtn')?.addEventListener('click', async () => {
+                const name = document.getElementById('playlistName')?.value || '';
+                setPlaylistStatus('…');
+                const res = await runPlaylistAction('importPlaylistBtn', 'import-playlist', name);
+                const btn = document.getElementById('importPlaylistBtn');
+                if (btn) btn.textContent = tr('importPlaylist', 'Import as playlist');
+                if (!res || res.canceled) { setPlaylistStatus(''); return; }
+                if (res.ok) {
+                    setPlaylistStatus(tr('importDone', 'Playlist created') + ': ' + res.count + (res.url ? ' — ' + res.url : ''));
+                } else {
+                    setPlaylistStatus(tr('importFailed', 'Import failed') + (res.error ? ': ' + res.error : ''), true);
+                }
+            });
+
+            ipcRenderer.on('playlist-import-progress', (_, p) => {
+                const btn = document.getElementById('importPlaylistBtn');
+                if (btn && p && typeof p.done === 'number') {
+                    btn.textContent = p.done + ' / ' + p.total;
+                }
             });
 
             document.getElementById('lastFmEnabled')?.addEventListener('change', (e) => {
@@ -1731,6 +2190,9 @@ selector.appendChild(option);
                 const fragment = document.createDocumentFragment();
                 fragment.appendChild(createTextElement('activity-header-preview', 'Listening to SoundCloud'));
 
+                // exact strings Discord will show (sent by main via rpcPreview)
+                const p = trackInfo.rpcPreview && trackInfo.rpcPreview.playing ? trackInfo.rpcPreview : null;
+
                 const row = document.createElement('div');
                 if (options.inlineRow) {
                     row.style.display = 'flex';
@@ -1742,7 +2204,16 @@ selector.appendChild(option);
 
                 const imageWrap = document.createElement('div');
                 imageWrap.className = 'activity-image-preview';
-                const artworkUrl = safeRemoteUrl(trackInfo.artwork).replace('50x50.', '300x300.');
+                let artworkUrl = safeRemoteUrl(trackInfo.artwork).replace('50x50.', '300x300.');
+                if (p) {
+                    if (p.largeImageKey && p.largeImageKey.startsWith('https://')) {
+                        artworkUrl = p.largeImageKey;
+                    } else if (p.largeImageKey === 'soundcloud-logo') {
+                        artworkUrl = 'https://cdn.discordapp.com/app-assets/1090770350251458592/1090771481627197580.png?size=160';
+                    } else {
+                        artworkUrl = ''; // image mode "none"
+                    }
+                }
                 if (artworkUrl) {
                     const img = document.createElement('img');
                     img.src = artworkUrl;
@@ -1768,8 +2239,15 @@ selector.appendChild(option);
 
                 const details = document.createElement('div');
                 details.className = 'activity-details-preview';
-                details.appendChild(createTextElement('activity-name-preview', safeText(trackInfo.title, 'Unknown Track')));
-                details.appendChild(createTextElement('activity-details-text-preview', 'by ' + safeText(trackInfo.author, 'Unknown Artist')));
+                details.appendChild(
+                    createTextElement('activity-name-preview', p ? p.details : safeText(trackInfo.title, 'Unknown Track')),
+                );
+                details.appendChild(
+                    createTextElement(
+                        'activity-details-text-preview',
+                        p ? p.state : 'by ' + safeText(trackInfo.author, 'Unknown Artist'),
+                    ),
+                );
 
                 const progressContainer = document.createElement('div');
                 progressContainer.className = 'progress-bar-container-preview';
@@ -1792,17 +2270,24 @@ selector.appendChild(option);
                 timeDisplay.appendChild(currentTime);
                 timeDisplay.appendChild(totalTime);
                 progressContainer.appendChild(timeDisplay);
-                details.appendChild(progressContainer);
+                // progress hidden in discord when progressType != 'bar'
+                if (!p || p.progressType === 'bar') {
+                    details.appendChild(progressContainer);
+                }
 
                 const trackUrl = safeRemoteUrl(trackInfo.url);
                 if (options.displayButtons && trackUrl) {
                     const buttons = document.createElement('div');
                     buttons.className = 'activity-buttons-preview';
-                    const button = document.createElement('button');
-                    button.className = 'activity-button-preview';
-                    button.textContent = 'Listen on SoundCloud';
-                    button.addEventListener('click', () => shell.openExternal(trackUrl));
-                    buttons.appendChild(button);
+                    const previewButtons = p && Array.isArray(p.buttons) && p.buttons.length ? p.buttons : null;
+                    (previewButtons || [{ label: 'Listen on SoundCloud', url: trackUrl }]).forEach((b) => {
+                        const button = document.createElement('button');
+                        button.className = 'activity-button-preview';
+                        button.textContent = b.label || 'Open';
+                        const href = safeRemoteUrl(b.url || '') || trackUrl;
+                        button.addEventListener('click', () => shell.openExternal(href));
+                        buttons.appendChild(button);
+                    });
                     details.appendChild(buttons);
                 }
 
@@ -1829,7 +2314,11 @@ selector.appendChild(option);
                 imageWrap.className = 'activity-image-preview';
                 const details = document.createElement('div');
                 details.className = 'activity-details-preview';
-                details.appendChild(createTextElement('activity-details-text-preview', 'Paused'));
+                const idleLabel =
+                    options.idleLabel ||
+                    (window.__t && window.__t.paused) ||
+                    'Paused';
+                details.appendChild(createTextElement('activity-details-text-preview', idleLabel));
                 row.appendChild(imageWrap);
                 row.appendChild(details);
                 fragment.appendChild(row);
@@ -1869,7 +2358,17 @@ selector.appendChild(option);
                     }));
                     startProgressUpdate(trackInfo);
                 } else if (displayWhenIdling) {
-                    activityContent.appendChild(createPausedPreview({ inlineRow: false }));
+                    activityContent.appendChild(
+                        createPausedPreview({
+                            inlineRow: false,
+                            idleLabel:
+                                trackInfo &&
+                                trackInfo.rpcPreview &&
+                                trackInfo.rpcPreview.playing === false
+                                    ? trackInfo.rpcPreview.idleLabel
+                                    : undefined,
+                        }),
+                    );
                 }
 
                 if (activitySection) activitySection.appendChild(activityContent);
@@ -1915,6 +2414,7 @@ selector.appendChild(option);
 
             ipcRenderer.on('update-translations', () => {
                 ipcRenderer.invoke('get-translations').then((translations) => {
+                    window.__t = translations; // dynamic strings read the current locale from here
                     document.querySelectorAll('[data-i18n]').forEach(element => {
                         const key = element.getAttribute('data-i18n');
                         if (key && translations[key]) {
@@ -2008,6 +2508,17 @@ selector.appendChild(option);
 
     public getView(): BrowserView | null {
         return this.view;
+    }
+
+    /** Rebuilds the settings HTML in place (after bulk setting changes like resets). */
+    public reloadContent(): void {
+        if (this.useMacOptimizations) {
+            // macOS lifecycle tears the panel down on hide anyway
+            this.teardownView();
+            return;
+        }
+        if (!this.view) return;
+        this.view.webContents.loadURL(`data:text/html,${encodeURIComponent(this.getHtml())}`);
     }
 
     public updateTranslations(translationService: TranslationService): void {

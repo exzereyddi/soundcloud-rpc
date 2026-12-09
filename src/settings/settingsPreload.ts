@@ -11,6 +11,8 @@ const SEND_CHANNELS = new Set([
     'export-session',
     'import-session',
     'open-data-folder',
+    'reset-settings-section',
+    'reset-all-settings',
 ]);
 
 const INVOKE_CHANNELS = new Set([
@@ -27,9 +29,24 @@ const INVOKE_CHANNELS = new Set([
     'refresh-plugins',
     'set-plugin-enabled',
     'get-accounts',
+    'get-cache-size',
+    'get-cache-contents',
+    'cache-clear-all',
+    'export-likes',
+    'export-playlists',
+    'export-playlist',
+    'get-playlists',
+    'import-preview',
+    'import-playlist',
 ]);
 
-const ON_CHANNELS = new Set(['presence-preview-update', 'theme-changed', 'update-translations', 'accounts-updated']);
+const ON_CHANNELS = new Set([
+    'presence-preview-update',
+    'theme-changed',
+    'update-translations',
+    'accounts-updated',
+    'playlist-import-progress',
+]);
 
 function isHttpsUrl(value: string): boolean {
     try {

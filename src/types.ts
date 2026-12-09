@@ -22,6 +22,8 @@ export interface TrackInfo {
     isLiked: boolean;
     /** SoundCloud URL of the track */
     url: string;
+    /** Player volume 0..1, -1 when unknown */
+    volume?: number;
 }
 
 /**
@@ -68,63 +70,13 @@ export interface NormalizedTrackInfo {
     track: string;
 }
 
-/**
- * Translation keys used throughout the application
- */
-export interface Translations {
-    client: string;
-    darkMode: string;
-    adBlocker: string;
-    enableAdBlocker: string;
-    changesAppRestart: string;
-    proxy: string;
-    proxyHost: string;
-    proxyPort: string;
-    enableProxy: string;
-    enableLastFm: string;
-    lastfm: string;
-    lastFmApiKey: string;
-    lastFmApiSecret: string;
-    createApiKeyLastFm: string;
-    noCallbackUrl: string;
-    webhooks: string;
-    discord: string;
-    enableWebhooks: string;
-    webhookUrl: string;
-    webhookTrigger: string;
-    webhookDescription: string;
-    showWebhookExample: string;
-    enableRichPresence: string;
-    displayWhenPaused: string;
-    displaySmallIcon: string;
-    displayButtons: string;
-    useArtistInStatusLine: string;
-    enableRichPresencePreview: string;
-    richPresencePreview: string;
-    richPresencePreviewDescription: string;
-    applyChanges: string;
-    minimizeToTray: string;
-    enableNavigationControls: string;
-    enableTrackParser: string;
-    trackParserDescription: string;
-    enableAutoUpdater: string;
-    customThemes: string;
-    selectCustomTheme: string;
-    noTheme: string;
-    openThemesFolder: string;
-    refreshThemes: string;
-    customThemeDescription: string;
-    plugins: string;
-    openPluginsFolder: string;
-    refreshPlugins: string;
-    pluginsDescription: string;
-    noPluginsFound: string;
-    pressF1ToOpenSettings: string;
-    closeSettings: string;
-    noActivityToShow: string;
-    richPresencePreviewTitle: string;
-    listenOnSoundcloud: string;
-}
+import type * as enTranslations from './i18n/en.json';
+
+/** Every translation key that exists in en.json (the reference locale). */
+export type TranslationKey = keyof typeof enTranslations;
+
+/** A full translation map: one string per key of the reference locale. */
+export type Translations = Record<TranslationKey, string>;
 
 /**
  * Update reason for track state changes

@@ -1,7 +1,6 @@
 import { BrowserView } from 'electron';
 import type ElectronStore from 'electron-store';
 import * as crypto from 'crypto';
-import fetch from 'cross-fetch';
 import { normalizeTrackInfo } from '../utils/trackParser';
 import type { LastFmTrackData } from '../types';
 

@@ -37,6 +37,12 @@ export function validateTrackInfo(data: unknown): TrackInfo | null {
     if (!data || typeof data !== 'object' || Array.isArray(data)) return null;
     const input = data as Partial<Record<keyof TrackInfo, unknown>>;
 
+    const volume =
+        typeof (input as { volume?: unknown }).volume === 'number' &&
+        Number.isFinite((input as { volume?: number }).volume)
+            ? Math.min(1, Math.max(-1, (input as { volume?: number }).volume as number))
+            : undefined;
+
     return {
         title: cleanTrackString(input.title, 300),
         author: cleanTrackString(input.author, 200),
@@ -46,6 +52,7 @@ export function validateTrackInfo(data: unknown): TrackInfo | null {
         isPlaying: typeof input.isPlaying === 'boolean' ? input.isPlaying : false,
         isLiked: typeof input.isLiked === 'boolean' ? input.isLiked : false,
         url: cleanTrackUrl(input.url),
+        ...(volume !== undefined ? { volume } : {}),
     };
 }
 

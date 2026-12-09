@@ -23,12 +23,17 @@ interface AudioEntry {
     file: string;
     bytes: number;
     savedAt: number;
+    lastUsed?: number;
 }
 
 interface PlayedEntry {
     first: number;
     last: number;
     plays: number;
+}
+
+interface PlayedUrlEntry {
+    last: number;
 }
 
 interface Stats {
@@ -50,18 +55,112 @@ interface Stats {
 interface HlsEntry {
     file: string;
     savedAt: number;
+    lastUsed?: number;
+}
+
+/** One cached track as shown on the offline page. */
+export interface OfflineTrack {
+    urn: string;
+    kind: 'audio' | 'hls';
+    url: string;
+    savedAt: number;
+}
+
+/** Paths that never represent a playable track (permalink second segment). */
+const NON_TRACK_SEGMENTS = new Set([
+    'sets',
+    'likes',
+    'tracks',
+    'albums',
+    'reposts',
+    'following',
+    'followers',
+    'popular-tracks',
+    'spotlight',
+    'stations',
+    'comments',
+    'you',
+    'discover',
+    'stream',
+    'search',
+    'upload',
+    'messages',
+    'charts',
+]);
+
+/** Max remembered played-track URLs, oldest are dropped. */
+const MAX_PLAYED_URLS = 4000;
+
+/** Default upper bound for the whole media cache. */
+const DEFAULT_CACHE_MAX_MB = 2048;
+
+/** Freshly cached files are never evicted within this window. */
+const EVICT_GRACE_MS = 10 * 60 * 1000;
+
+/** Files whose permalink path looks like a SoundCloud track page. */
+export function trackPermalinkPath(url: string): string | null {
+    try {
+        const u = new URL(url);
+        if (u.hostname !== 'soundcloud.com' && !u.hostname.endsWith('.soundcloud.com')) return null;
+        const segments = u.pathname.split('/').filter(Boolean);
+        if (segments.length !== 2) return null;
+        if (NON_TRACK_SEGMENTS.has(segments[0].toLowerCase())) return null;
+        if (NON_TRACK_SEGMENTS.has(segments[1].toLowerCase())) return null;
+        return `/${segments[0]}/${segments[1]}`;
+    } catch {
+        return null;
+    }
+}
+
+/** Stable cache key for an api-v2 GET: path + sorted query minus volatile params. */
+export function apiCacheKey(u: URL, dropParams: ReadonlySet<string> = API_DROP_PARAMS): string {
+    const params: string[] = [];
+    u.searchParams.forEach((value, key) => {
+        if (!dropParams.has(key)) params.push(`${key}=${value}`);
+    });
+    params.sort();
+    return `${u.pathname}?${params.join('&')}`;
+}
+
+/** Folder name used for a track's HLS cache. */
+export function hlsFolderName(urn: string): string {
+    return 'h_' + urn.replace(/[^A-Za-z0-9._-]/g, '_');
 }
 
 /** api-v2 GET endpoints that are safe to pre-save (list pages, not personal/live data). */
 const API_CACHE_PATH_RE: RegExp[] = [
     /^\/users\/\d+\/likes/,
-    /^\/users\/\d+\/(tracks|playlists|reposts|followings)/,
+    /^\/users\/\d+\/track_likes/,
+    /^\/me\/track_likes\/ids/,
+    /^\/users\/\d+\/(tracks|playlists|playlists_without_albums|albums|reposts|track_and_playlist_reposts|popular-tracks|comments|followings)/,
     /^\/stream/,
     /^\/tracks\/\d+\/related/,
 ];
 
-/** Query params that must not take part in the cache key. */
-const API_DROP_PARAMS = new Set(['client_id', 'app_version', 'app_version_immutable', 'umg_country', 'schedule']);
+/**
+ * Query params that must not take part in the cache key.
+ * request_uuid/consent_state/amplitude_session_id are unique PER REQUEST or per
+ * session — with them in the key every fetch was a brand-new cache entry and
+ * redirects could never hit (apiRedirected was always 0).
+ */
+const API_DROP_PARAMS = new Set([
+    'client_id',
+    'app_version',
+    'app_version_immutable',
+    'umg_country',
+    'schedule',
+    'request_uuid',
+    'session_uuid',
+    'amplitude_session_id',
+    'consent_state',
+    'device_id',
+    'timestamp',
+    'cb',
+    'rand',
+    'rnd',
+    'cachebuster',
+    '_',
+]);
 
 /**
  * Persistent on-disk cache for SoundCloud streams and artwork.
@@ -87,7 +186,12 @@ export class CacheService {
     private pendingAudio = new Set<string>();
     private pendingArt = new Set<string>();
     private played: Record<string, PlayedEntry> = {};
+    private playedUrls: Record<string, PlayedUrlEntry> = {};
+    private playedUrlsFile: string;
+    private playedUrlsSaveTimer: ReturnType<typeof setTimeout> | null = null;
     private playedSaveTimer: ReturnType<typeof setTimeout> | null = null;
+    private lastPlayedUrn: string | null = null;
+    private evictTimer: ReturnType<typeof setTimeout> | null = null;
     private stats: Stats = {
         mediaSeen: 0,
         artSeen: 0,
@@ -117,6 +221,7 @@ export class CacheService {
         this.apiIndexFile = path.join(this.baseDir, 'api-index.json');
         this.hlsIndexFile = path.join(this.baseDir, 'hls-index.json');
         this.playedFile = path.join(this.baseDir, 'played.json');
+        this.playedUrlsFile = path.join(this.baseDir, 'played-urls.json');
         this.statsFile = path.join(this.baseDir, 'stats.json');
         try {
             mkdirRecursive(this.audioDir);
@@ -127,7 +232,9 @@ export class CacheService {
             this.loadApiIndex();
             this.loadHlsIndex();
             this.repairBrokenHlsCaches();
+            this.enforceLimit();
             this.loadPlayed();
+            this.loadPlayedUrls();
             this.writeStats();
             this.statsTimer = setInterval(() => {
                 if (this.statsDirty) {
@@ -181,10 +288,13 @@ export class CacheService {
     private repairBrokenHlsCaches(): void {
         let changed = false;
         for (const [urn] of [...this.hlsIndex]) {
-            const folder = 'h_' + urn.replace(/[^A-Za-z0-9._\-]/g, '_');
+            const folder = hlsFolderName(urn);
             const playlistPath = path.join(this.hlsDir, folder, 'playlist.m3u8');
             try {
-                if (fs.existsSync(playlistPath) && fs.readFileSync(playlistPath, 'utf-8').includes('playback.media-streaming')) {
+                if (
+                    fs.existsSync(playlistPath) &&
+                    fs.readFileSync(playlistPath, 'utf-8').includes('playback.media-streaming')
+                ) {
                     fs.rmSync(path.join(this.hlsDir, folder), { recursive: true, force: true });
                     this.hlsIndex.delete(urn);
                     changed = true;
@@ -226,10 +336,7 @@ export class CacheService {
 
     private saveAudioIndex() {
         try {
-            fs.writeFileSync(
-                this.audioIndexFile,
-                JSON.stringify(Object.fromEntries(this.audioIndex), null, 1),
-            );
+            fs.writeFileSync(this.audioIndexFile, JSON.stringify(Object.fromEntries(this.audioIndex), null, 1));
         } catch (error) {
             console.error('[cache] failed to save audio index:', error);
         }
@@ -253,6 +360,25 @@ export class CacheService {
         }
     }
 
+    private loadPlayedUrls() {
+        try {
+            if (fs.existsSync(this.playedUrlsFile)) {
+                this.playedUrls = JSON.parse(fs.readFileSync(this.playedUrlsFile, 'utf-8'));
+            }
+        } catch (error) {
+            console.error('[cache] failed to load played urls:', error);
+            this.playedUrls = {};
+        }
+    }
+
+    private flushPlayedUrls() {
+        try {
+            fs.writeFileSync(this.playedUrlsFile, JSON.stringify(this.playedUrls, null, 1));
+        } catch (error) {
+            console.error('[cache] failed to save played urls:', error);
+        }
+    }
+
     /** Serves cached files with Range support so seeking keeps working. */
     registerProtocol() {
         protocol.handle('sc-cache', async (request) => {
@@ -262,7 +388,7 @@ export class CacheService {
                 const id = decodeURIComponent(u.pathname).replace(/^\/+/, '');
                 if (host === 'hls') {
                     // id is "folder/file" and may contain slashes
-                    if (!id || !/^[A-Za-z0-9._\-\/]+$/.test(id) || id.includes('..')) {
+                    if (!id || !/^[A-Za-z0-9._\-/]+$/.test(id) || id.includes('..')) {
                         return new Response(null, { status: 400 });
                     }
                     const hlsPath = path.normalize(path.join(this.hlsDir, id));
@@ -307,7 +433,7 @@ export class CacheService {
                         },
                     });
                 }
-                if (!id || !/^[A-Za-z0-9._:\-]+$/.test(id)) {
+                if (!id || !/^[A-Za-z0-9._:-]+$/.test(id)) {
                     return new Response(null, { status: 400 });
                 }
                 const filePath =
@@ -321,15 +447,16 @@ export class CacheService {
                     return new Response(null, { status: 404 });
                 }
                 const stat = fs.statSync(filePath);
-                const contentType = host === 'api'
-                    ? 'application/json; charset=utf-8'
-                    : filePath.endsWith('.png')
-                      ? 'image/png'
-                      : filePath.endsWith('.webp')
-                        ? 'image/webp'
-                        : filePath.endsWith('.mp3')
-                          ? 'audio/mpeg'
-                          : 'image/jpeg';
+                const contentType =
+                    host === 'api'
+                        ? 'application/json; charset=utf-8'
+                        : filePath.endsWith('.png')
+                          ? 'image/png'
+                          : filePath.endsWith('.webp')
+                            ? 'image/webp'
+                            : filePath.endsWith('.mp3')
+                              ? 'audio/mpeg'
+                              : 'image/jpeg';
                 const extraHeaders: Record<string, string> =
                     host === 'api' ? { 'Access-Control-Allow-Origin': '*' } : {};
 
@@ -372,119 +499,169 @@ export class CacheService {
 
     /** Wires request interception into a browser session. */
     hook(session: Session, blocker?: any) {
-        session.webRequest.onBeforeRequest(
-            { urls: ['<all_urls>'] },
-            (details, callback) => {
-                try {
-                    const url = details.url;
-                    if (url.startsWith('https://api-v2.soundcloud.com/media/')) {
-                        this.stats.mediaSeen++;
-                        this.statsDirty = true;
-                        const u = new URL(url);
-                        const parts = u.pathname.split('/');
-                        const urn = decodeURIComponent(parts[2] ?? '');
-                        if (urn.startsWith('soundcloud:tracks:')) {
-                            this.markPlayed(urn);
+        session.webRequest.onBeforeRequest({ urls: ['<all_urls>'] }, (details, callback) => {
+            try {
+                // fetches issued from (service/shared) workers cannot follow our
+                // sc-cache:// redirects — Chromium dies with "Failed to convert
+                // value to 'Response'" console spam and the fetch breaks. Let the
+                // adblocker handle those, the cache leaves them untouched.
+                const frameType = (details as unknown as { frame?: { type?: string } }).frame?.type ?? '';
+                if (frameType.includes('worker')) {
+                    if (blocker) {
+                        try {
+                            blocker.onBeforeRequest(details, callback);
+                            return;
+                        } catch (error) {
+                            this.logError(`blocker delegate: ${(error as Error).message}`);
                         }
-                        if (this.store.get('cacheAudioEnabled', true)) {
-                            const isProgressive = u.pathname.includes('/stream/progressive');
-                            const isHls = u.pathname.includes('/stream/hls');
-                            if (isProgressive) {
-                                const entry = this.audioIndex.get(urn);
-                                if (entry && fs.existsSync(path.join(this.audioDir, entry.file))) {
-                                    this.stats.audioRedirected++;
-                                    this.statsDirty = true;
-                                    return callback({
-                                        redirectURL: `sc-cache://audio/${encodeURIComponent(entry.file)}`,
-                                    });
-                                }
-                                this.fetchProgressiveAsync(urn, url);
-                            } else if (isHls) {
-                                this.stats.hlsSeen++;
-                                this.statsDirty = true;
-                                const entry = this.hlsIndex.get(urn);
-                                if (entry && fs.existsSync(path.join(this.apiDir, entry.file))) {
-                                    this.stats.hlsRedirected++;
-                                    this.statsDirty = true;
-                                    return callback({ redirectURL: `sc-cache://api/${entry.file}` });
-                                }
-                                this.fetchHlsAsync(urn, url);
-                            }
-                        }
-                        // never let the adblocker touch media streams
-                        return callback({});
                     }
+                    callback({});
+                    return;
+                }
 
-                    if (url.startsWith('https://api-v2.soundcloud.com/') && details.method === 'GET') {
-                        const u = new URL(url);
-                        if (API_CACHE_PATH_RE.some((re) => re.test(u.pathname))) {
-                            this.stats.apiSeen++;
+                const url = details.url;
+                if (url.startsWith('https://api-v2.soundcloud.com/')) {
+                    this.noteClientId(new URL(url).searchParams.get('client_id'));
+                }
+                if (url.startsWith('https://api-v2.soundcloud.com/media/')) {
+                    this.stats.mediaSeen++;
+                    this.statsDirty = true;
+                    const u = new URL(url);
+                    const parts = u.pathname.split('/');
+                    const urn = decodeURIComponent(parts[2] ?? '');
+                    if (urn.startsWith('soundcloud:tracks:')) {
+                        this.markPlayed(urn);
+                    }
+                    if (this.store.get('cacheAudioEnabled', true)) {
+                        const isProgressive = u.pathname.includes('/stream/progressive');
+                        const isHls = u.pathname.includes('/stream/hls');
+                        if (isProgressive) {
+                            const entry = this.audioIndex.get(urn);
+                            if (entry && fs.existsSync(path.join(this.audioDir, entry.file))) {
+                                entry.lastUsed = Date.now();
+                                this.stats.audioRedirected++;
+                                this.statsDirty = true;
+                                return callback({
+                                    redirectURL: `sc-cache://audio/${encodeURIComponent(entry.file)}`,
+                                });
+                            }
+                            this.fetchProgressiveAsync(urn, url);
+                        } else if (isHls) {
+                            this.stats.hlsSeen++;
                             this.statsDirty = true;
-                            const offset = parseInt(u.searchParams.get('offset') ?? '0', 10) || 0;
-                            const key = this.apiKey(u);
-                            const fileName = this.apiIndex.get(key);
-                            if (offset > 0 && fileName && fs.existsSync(path.join(this.apiDir, fileName))) {
+                            const entry = this.hlsIndex.get(urn);
+                            if (entry && fs.existsSync(path.join(this.apiDir, entry.file))) {
+                                entry.lastUsed = Date.now();
+                                this.stats.hlsRedirected++;
+                                this.statsDirty = true;
+                                return callback({ redirectURL: `sc-cache://api/${entry.file}` });
+                            }
+                            this.fetchHlsAsync(urn, url);
+                        }
+                    }
+                    // never let the adblocker touch media streams
+                    return callback({});
+                }
+
+                if (url.startsWith('https://api-v2.soundcloud.com/') && details.method === 'GET') {
+                    const u = new URL(url);
+                    if (API_CACHE_PATH_RE.some((re) => re.test(u.pathname))) {
+                        this.stats.apiSeen++;
+                        this.statsDirty = true;
+                        const key = this.apiKey(u);
+                        const fileName = this.apiIndex.get(key);
+                        if (fileName) {
+                            const filePath = path.join(this.apiDir, fileName);
+                            if (fs.existsSync(filePath) && !this.isApiStale(filePath)) {
                                 this.stats.apiRedirected++;
                                 this.statsDirty = true;
                                 return callback({ redirectURL: `sc-cache://api/${fileName}` });
                             }
-                            if (offset > 0) {
-                                this.fetchApiAsync(key, url);
-                            }
-                            return callback({});
+                            // stale page — serve network and revalidate in the background
+                            this.apiIndex.delete(key);
+                            this.fetchApiAsync(key, url, true);
+                        } else {
+                            this.fetchApiAsync(key, url);
                         }
+                        return callback({});
                     }
+                }
 
-                    if (this.store.get('cacheArtEnabled', true) && url.includes('sndcdn.com/')) {
-                        const u = new URL(url);
-                        const isArt = u.pathname.includes('/artworks') || u.pathname.includes('/avatars');
-                        if (isArt) {
-                            this.stats.artSeen++;
+                if (this.store.get('cacheArtEnabled', true) && url.includes('sndcdn.com/')) {
+                    const u = new URL(url);
+                    const isArt = u.pathname.includes('/artworks') || u.pathname.includes('/avatars');
+                    if (isArt) {
+                        this.stats.artSeen++;
+                        this.statsDirty = true;
+                        const hash = crypto.createHash('sha256').update(url).digest('hex');
+                        const ext = path.extname(u.pathname) || '.jpg';
+                        const fileName = hash + ext;
+                        const filePath = path.join(this.artDir, fileName);
+                        if (fs.existsSync(filePath)) {
+                            this.stats.artRedirected++;
                             this.statsDirty = true;
-                            const hash = crypto.createHash('sha256').update(url).digest('hex');
-                            const ext = path.extname(u.pathname) || '.jpg';
-                            const fileName = hash + ext;
-                            const filePath = path.join(this.artDir, fileName);
-                            if (fs.existsSync(filePath)) {
-                                this.stats.artRedirected++;
-                                this.statsDirty = true;
-                                return callback({ redirectURL: `sc-cache://art/${fileName}` });
-                            }
-                            this.fetchArtAsync(url, filePath);
-                            return callback({});
+                            return callback({ redirectURL: `sc-cache://art/${fileName}` });
                         }
+                        this.fetchArtAsync(url, filePath);
+                        return callback({});
                     }
+                }
+            } catch (error) {
+                this.logError(`onBeforeRequest: ${(error as Error).message}`);
+            }
+            if (blocker) {
+                try {
+                    blocker.onBeforeRequest(details, callback);
+                    return;
                 } catch (error) {
-                    this.logError(`onBeforeRequest: ${(error as Error).message}`);
+                    this.logError(`blocker delegate: ${(error as Error).message}`);
                 }
-                if (blocker) {
-                    try {
-                        blocker.onBeforeRequest(details, callback);
-                        return;
-                    } catch (error) {
-                        this.logError(`blocker delegate: ${(error as Error).message}`);
-                    }
-                }
-                callback({});
-            },
-        );
+            }
+            callback({});
+        });
     }
 
     private apiKey(u: URL): string {
-        const params: string[] = [];
-        u.searchParams.forEach((value, key) => {
-            if (!API_DROP_PARAMS.has(key)) params.push(`${key}=${value}`);
-        });
-        params.sort();
-        return `${u.pathname}?${params.join('&')}`;
+        return apiCacheKey(u);
     }
 
-    private fetchApiAsync(key: string, url: string) {
-        if (this.pendingApi.has(key) || this.apiIndex.has(key)) return;
+    /**
+     * api page cache freshness: full TTL (cacheApiTtl minutes, default 60) for
+     * paged lists, a short 3-minute TTL for offset=0 — the first page must stay
+     * almost-fresh so new likes are never hidden for long, while back-and-forth
+     * navigation inside that window is instant.
+     */
+    private isApiStale(filePath: string, isFirstPage = false): boolean {
+        let minutes: number;
+        if (isFirstPage) {
+            minutes = 3;
+        } else {
+            const minutesRaw = parseInt(String(this.store.get('cacheApiTtl', 60)), 10);
+            minutes = Number.isFinite(minutesRaw) ? Math.min(10080, Math.max(5, minutesRaw)) : 60;
+        }
+        try {
+            return Date.now() - fs.statSync(filePath).mtimeMs > minutes * 60_000;
+        } catch {
+            return true;
+        }
+    }
+
+    private fetchApiAsync(key: string, url: string, force = false) {
+        if (this.pendingApi.has(key) || (!force && this.apiIndex.has(key))) return;
         this.pendingApi.add(key);
         (async () => {
             try {
-                const res = await net.fetch(url, { headers: { Accept: 'application/json' } });
+                const authCookie = this.getAuthCookie();
+                const res = await net.fetch(url, {
+                    headers: {
+                        Accept: 'application/json',
+                        'User-Agent':
+                            'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
+                        Referer: 'https://soundcloud.com/',
+                        // cookie VALUE in an Authorization header — cookie auth alone gets 401
+                        ...(authCookie ? { Authorization: `OAuth ${authCookie}` } : {}),
+                    },
+                });
                 if (!res.ok) throw new Error(`api HTTP ${res.status}`);
                 const text = await res.text();
                 if (text.length > 8 * 1024 * 1024) throw new Error('api payload too large');
@@ -512,7 +689,7 @@ export class CacheService {
         if (this.pendingHls.has(urn) || this.hlsIndex.has(urn)) return;
         this.pendingHls.add(urn);
         (async () => {
-            const folder = 'h_' + urn.replace(/[^A-Za-z0-9._\-]/g, '_');
+            const folder = hlsFolderName(urn);
             const tmpDir = path.join(this.hlsDir, folder + '.tmp');
             const finalDir = path.join(this.hlsDir, folder);
             try {
@@ -545,12 +722,7 @@ export class CacheService {
                         const initBuffer = await httpGetBuffer(abs);
                         if (initBuffer.length < 100) throw new Error('init segment too small');
                         fs.writeFileSync(path.join(tmpDir, 'init.mp4'), initBuffer);
-                        out.push(
-                            rawLine.replace(
-                                /URI="[^"]+"/,
-                                `URI="sc-cache://hls/${folder}/init.mp4"`,
-                            ),
-                        );
+                        out.push(rawLine.replace(/URI="[^"]+"/, `URI="sc-cache://hls/${folder}/init.mp4"`));
                         continue;
                     }
                     if (line.startsWith('#') || line === '') {
@@ -560,9 +732,9 @@ export class CacheService {
                     const absolute = new URL(line, info.url).toString();
                     const buffer = await httpGetBuffer(absolute);
                     if (buffer.length < 1024) throw new Error(`segment ${segmentIndex} too small`);
-                    const segmentName = `seg_${String(segmentIndex).padStart(4, '0')}${path.extname(
-                        new URL(absolute).pathname,
-                    ) || '.aac'}`;
+                    const segmentName = `seg_${String(segmentIndex).padStart(4, '0')}${
+                        path.extname(new URL(absolute).pathname) || '.aac'
+                    }`;
                     fs.writeFileSync(path.join(tmpDir, segmentName), buffer);
                     out.push(`sc-cache://hls/${folder}/${segmentName}`);
                     segmentIndex++;
@@ -585,6 +757,7 @@ export class CacheService {
                 this.saveHlsIndex();
                 this.stats.hlsFetched++;
                 this.statsDirty = true;
+                this.scheduleEviction();
             } catch (error) {
                 try {
                     if (fs.existsSync(tmpDir)) fs.rmSync(tmpDir, { recursive: true, force: true });
@@ -609,7 +782,7 @@ export class CacheService {
                 if (!data?.url) throw new Error('progressive payload missing url');
                 const buffer = await httpGetBuffer(data.url);
                 if (buffer.length < 1024) throw new Error(`audio too small (${buffer.length}b)`);
-                const fileName = urn.replace(/[^A-Za-z0-9:_\-]/g, '_') + '.mp3';
+                const fileName = urn.replace(/[^A-Za-z0-9:_-]/g, '_') + '.mp3';
                 fs.writeFileSync(path.join(this.audioDir, fileName), buffer);
                 this.audioIndex.set(urn, {
                     file: fileName,
@@ -619,6 +792,7 @@ export class CacheService {
                 this.saveAudioIndex();
                 this.stats.audioFetched++;
                 this.statsDirty = true;
+                this.scheduleEviction();
             } catch (error) {
                 this.logError(`audio ${urn}: ${(error as Error).message}`);
             } finally {
@@ -639,6 +813,7 @@ export class CacheService {
                 fs.renameSync(tmp, filePath);
                 this.stats.artFetched++;
                 this.statsDirty = true;
+                this.scheduleEviction();
             } catch (error) {
                 this.logError(`art ${(error as Error).message} <- ${url.slice(0, 100)}`);
             } finally {
@@ -649,6 +824,7 @@ export class CacheService {
 
     private markPlayed(urn: string) {
         const now = Date.now();
+        this.lastPlayedUrn = urn;
         const entry = this.played[urn];
         if (entry) {
             entry.last = now;
@@ -673,7 +849,10 @@ export class CacheService {
     flush() {
         if (this.statsTimer) clearInterval(this.statsTimer);
         if (this.playedSaveTimer) clearTimeout(this.playedSaveTimer);
+        if (this.playedUrlsSaveTimer) clearTimeout(this.playedUrlsSaveTimer);
+        if (this.evictTimer) clearTimeout(this.evictTimer);
         this.flushPlayed();
+        this.flushPlayedUrls();
         this.saveAudioIndex();
         this.saveHlsIndex();
         this.writeStats();
@@ -705,6 +884,420 @@ export class CacheService {
         return out;
     }
 
+    /** Everything the offline page can play, newest first, capped. */
+    getOfflineTracks(limit = 100): OfflineTrack[] {
+        const byUrn = new Map<string, OfflineTrack>();
+        for (const [urn, entry] of this.audioIndex) {
+            if (!fs.existsSync(path.join(this.audioDir, entry.file))) continue;
+            byUrn.set(urn, {
+                urn,
+                kind: 'audio',
+                url: `sc-cache://audio/${encodeURIComponent(entry.file)}`,
+                savedAt: entry.savedAt,
+            });
+        }
+        for (const [urn, entry] of this.hlsIndex) {
+            if (byUrn.has(urn)) continue; // progressive copy wins: better seeking support
+            const folder = hlsFolderName(urn);
+            if (!fs.existsSync(path.join(this.hlsDir, folder, 'playlist.m3u8'))) continue;
+            byUrn.set(urn, {
+                urn,
+                kind: 'hls',
+                url: `sc-cache://hls/${folder}/playlist.m3u8`,
+                savedAt: entry.savedAt,
+            });
+        }
+        return [...byUrn.values()].sort((a, b) => b.savedAt - a.savedAt).slice(0, limit);
+    }
+
+    /** Urn of the most recently requested media stream — the "current" track. */
+    getLastPlayedUrn(): string | null {
+        return this.lastPlayedUrn;
+    }
+
+    /** Remembers the client_id seen on api-v2 requests (needed for playlist export/import). */
+    private noteClientId(clientId: string | null): void {
+        if (!clientId || clientId === this.store.get('lastClientId', '')) return;
+        this.store.set('lastClientId', clientId);
+    }
+
+    /** Last client_id observed on live api-v2 traffic. */
+    getClientId(): string {
+        return String(this.store.get('lastClientId', '') ?? '');
+    }
+
+    /** The SoundCloud web app sends OAuth headers on api-v2 calls — remember for export/import. */
+    noteAuthToken(header: string): void {
+        const value = String(header ?? '').trim();
+        if (!value.startsWith('OAuth ') || value.length > 200) return;
+        if (value === this.store.get('lastAuthToken', '')) return;
+        this.store.set('lastAuthToken', value);
+    }
+
+    /** Last Authorization header seen on live api-v2 traffic. */
+    getAuthToken(): string {
+        return String(this.store.get('lastAuthToken', '') ?? '');
+    }
+
+    /**
+     * The web app of SoundCloud authorizes api-v2 calls with the oauth_token
+     * COOKIE (not an Authorization header). main periodically hands the cookie
+     * value over so background cache fetches can authenticate the same way.
+     */
+    noteAuthCookie(value: string): void {
+        const v = String(value ?? '').slice(0, 2048);
+        if (v === this.store.get('lastOauthCookie', '')) return;
+        this.store.set('lastOauthCookie', v);
+    }
+
+    getAuthCookie(): string {
+        return String(this.store.get('lastOauthCookie', '') ?? '');
+    }
+
+    /** Drops the captured oauth header (after a 401 — next api call re-captures a fresh one). */
+    clearAuthToken(): void {
+        try {
+            this.store.delete('lastAuthToken');
+        } catch {}
+    }
+
+    /** Everything cached, for the settings "cache contents" view. */
+    getCacheContents(): {
+        entries: Array<{ urn: string; kind: string; savedAt: number }>;
+        counts: { audio: number; hls: number; art: number; api: number };
+        bytes: number;
+    } {
+        const entries: Array<{ urn: string; kind: string; savedAt: number }> = [];
+        for (const [urn, entry] of this.audioIndex) {
+            entries.push({ urn, kind: 'mp3', savedAt: entry.savedAt });
+        }
+        for (const [urn, entry] of this.hlsIndex) {
+            entries.push({ urn, kind: 'hls', savedAt: entry.savedAt });
+        }
+        entries.sort((a, b) => b.savedAt - a.savedAt);
+        let artCount = 0;
+        let apiCount = 0;
+        try {
+            artCount = fs.readdirSync(this.artDir).filter((f) => !f.endsWith('.tmp')).length;
+        } catch {}
+        try {
+            apiCount = fs.readdirSync(this.apiDir).filter((f) => f.endsWith('.json')).length;
+        } catch {}
+        return {
+            entries: entries.slice(0, 200),
+            counts: { audio: this.audioIndex.size, hls: this.hlsIndex.size, art: artCount, api: apiCount },
+            bytes: dirSize(this.baseDir),
+        };
+    }
+
+    /** True while a background fetch for that urn is still running. */
+    isFetchPending(urn: string): boolean {
+        return this.pendingAudio.has(urn) || this.pendingHls.has(urn);
+    }
+
+    /**
+     * A single playable local file for a cached track:
+     * progressive caches are returned as-is, HLS caches (fMP4 init + segments)
+     * are concatenated once into combined.m4a next to the playlist.
+     */
+    async getPlayableFile(urn: string): Promise<string | null> {
+        const audio = this.audioIndex.get(urn);
+        if (audio) {
+            const filePath = path.join(this.audioDir, audio.file);
+            if (fs.existsSync(filePath)) return filePath;
+        }
+        if (!this.hlsIndex.has(urn)) return null;
+        const folder = hlsFolderName(urn);
+        const dir = path.join(this.hlsDir, folder);
+        const playlistPath = path.join(dir, 'playlist.m3u8');
+        const combined = path.join(dir, 'combined.m4a');
+        try {
+            if (fs.existsSync(combined)) return combined;
+            const playlist = fs.readFileSync(playlistPath, 'utf-8');
+            const pieces: string[] = [];
+            const mapMatch = playlist.match(/#EXT-X-MAP:URI="([^"]+)"/);
+            if (mapMatch) pieces.push(this.resolvePlaylistEntry(folder, mapMatch[1]));
+            for (const rawLine of playlist.split(/\r?\n/)) {
+                const line = rawLine.trim();
+                if (!line || line.startsWith('#')) continue;
+                pieces.push(this.resolvePlaylistEntry(folder, line));
+            }
+            if (!pieces.length) throw new Error('empty playlist');
+            fs.writeFileSync(combined, Buffer.concat(pieces.map((p) => fs.readFileSync(p))));
+            return combined;
+        } catch (error) {
+            this.logError(`combine ${urn}: ${(error as Error).message}`);
+            return null;
+        }
+    }
+
+    /** Playlist entries are rewritten to sc-cache://hls/<folder>/<base>; map back to a disk path. */
+    private resolvePlaylistEntry(folder: string, entry: string): string {
+        const prefix = `sc-cache://hls/${folder}/`;
+        const name = entry.startsWith(prefix) ? entry.slice(prefix.length) : entry;
+        const base = path.basename(name);
+        if (!/^[A-Za-z0-9._-]+$/.test(base)) throw new Error(`bad playlist entry: ${entry.slice(0, 80)}`);
+        return path.join(this.hlsDir, folder, base);
+    }
+
+    /** Remembers a played track by its permalink path (for "already heard" marks). */
+    markPlayedUrl(url: string): void {
+        const permalink = trackPermalinkPath(url);
+        if (!permalink) return;
+        this.playedUrls[permalink] = { last: Date.now() };
+        const keys = Object.keys(this.playedUrls);
+        if (keys.length > MAX_PLAYED_URLS) {
+            keys.sort((a, b) => this.playedUrls[a].last - this.playedUrls[b].last)
+                .slice(0, keys.length - MAX_PLAYED_URLS)
+                .forEach((k) => delete this.playedUrls[k]);
+        }
+        if (this.playedUrlsSaveTimer) clearTimeout(this.playedUrlsSaveTimer);
+        this.playedUrlsSaveTimer = setTimeout(() => {
+            this.playedUrlsSaveTimer = null;
+            this.flushPlayedUrls();
+        }, 5000);
+    }
+
+    getPlayedUrls(): string[] {
+        return Object.keys(this.playedUrls);
+    }
+
+    /**
+     * Content script that marks already-played tracks in SoundCloud lists.
+     * New paths can be pushed later via window.__scPlayedAdd(path).
+     */
+    getPlayedBadgeScript(): string {
+        const initial = JSON.stringify(Object.keys(this.playedUrls));
+        return `
+(function() {
+    // re-injected when the setting is toggled back on: the old observer must not survive
+    if (window.__scPlayedBadgeObserver) {
+        try { window.__scPlayedBadgeObserver.disconnect(); } catch (e) {}
+    }
+    if (window.__scPlayedBadgeActive) return;
+    window.__scPlayedBadgeActive = true; // main flips this to false when the setting is turned off
+    const played = new Set(${initial});
+    if (!document.getElementById('sc-played-style')) {
+        const style = document.createElement('style');
+        style.id = 'sc-played-style';
+        style.textContent =
+            '.sc-played-mark{display:inline-block;vertical-align:middle;margin-left:6px;padding:0 5px;' +
+            'border-radius:4px;background:rgba(74,222,128,.15);color:#4ade80;' +
+            'border:1px solid rgba(74,222,128,.35);font:600 10px/1.6 system-ui,sans-serif;pointer-events:none}';
+        document.head.appendChild(style);
+    }
+    window.__scPlayedAdd = function(p) {
+        if (typeof p === 'string' && !played.has(p)) { played.add(p); schedule(); }
+        return played.size;
+    };
+    let scheduled = false;
+    function schedule() {
+        if (scheduled || window.__scPlayedBadgeActive === false) return;
+        scheduled = true;
+        requestAnimationFrame(mark);
+    }
+    function mark() {
+        scheduled = false;
+        if (window.__scPlayedBadgeActive === false) return;
+        document.querySelectorAll('a.soundTitle__title, a.playableTile__heading, a.audibleTile__heading').forEach(function(a) {
+            const href = a.getAttribute('href');
+            if (!href) return;
+            if (played.has(href.split('?')[0])) {
+                if (a.dataset.scPlayed) return;
+                a.dataset.scPlayed = '1';
+                const badge = document.createElement('span');
+                badge.className = 'sc-played-mark';
+                badge.textContent = '\\u2713';
+                a.insertAdjacentElement('afterend', badge);
+            }
+        });
+    }
+    const observer = new MutationObserver(schedule);
+    observer.observe(document.body, { childList: true, subtree: true });
+    window.__scPlayedBadgeObserver = observer;
+    mark();
+})();
+`;
+    }
+
+    /** Wipes every cached byte (audio, hls, art, api pages) and resets the indexes. History (played) stays. */
+    clearAll(): void {
+        const wipe = (dir: string) => {
+            try {
+                for (const entry of fs.readdirSync(dir)) {
+                    fs.rmSync(path.join(dir, entry), { recursive: true, force: true });
+                }
+            } catch (error) {
+                this.logError(`clear ${dir}: ${(error as Error).message}`);
+            }
+        };
+        wipe(this.audioDir);
+        wipe(this.artDir);
+        wipe(this.apiDir);
+        wipe(this.hlsDir);
+        this.audioIndex.clear();
+        this.apiIndex.clear();
+        this.hlsIndex.clear();
+        this.saveAudioIndex();
+        this.saveApiIndex();
+        this.saveHlsIndex();
+    }
+
+    /** Total size of the whole cache directory in bytes. */
+    async getCacheSizeBytes(): Promise<number> {
+        const walk = async (dir: string): Promise<number> => {
+            let entries: fs.Dirent[];
+            try {
+                entries = await fs.promises.readdir(dir, { withFileTypes: true });
+            } catch {
+                return 0;
+            }
+            let sum = 0;
+            for (const entry of entries) {
+                try {
+                    if (entry.isDirectory()) {
+                        sum += await walk(path.join(dir, entry.name));
+                    } else {
+                        sum += (await fs.promises.stat(path.join(dir, entry.name))).size;
+                    }
+                } catch {
+                    // skip vanished entries
+                }
+            }
+            return sum;
+        };
+        return walk(this.baseDir);
+    }
+
+    /** Debounced entry point for eviction after writes. */
+    private scheduleEviction(): void {
+        if (this.evictTimer) return;
+        this.evictTimer = setTimeout(() => {
+            this.evictTimer = null;
+            try {
+                this.enforceLimit();
+            } catch (error) {
+                this.logError(`evict: ${(error as Error).message}`);
+            }
+        }, 5000);
+        this.evictTimer.unref?.();
+    }
+
+    /**
+     * LRU eviction: when the media cache (audio + hls + artwork) grows past
+     * cacheMaxMB, the least recently used entries are deleted until we are
+     * back under 90% of the limit. Files younger than EVICT_GRACE_MS are safe.
+     */
+    enforceLimit(): void {
+        const parsed = parseInt(String(this.store.get('cacheMaxMB', DEFAULT_CACHE_MAX_MB)), 10);
+        const limitMb = Number.isFinite(parsed) ? Math.min(51200, Math.max(50, parsed)) : DEFAULT_CACHE_MAX_MB;
+        if (String(this.store.get('cacheMaxMB', DEFAULT_CACHE_MAX_MB)) !== String(limitMb)) {
+            this.store.set('cacheMaxMB', limitMb);
+        }
+        const limit = limitMb * 1024 * 1024;
+        const graceThreshold = Date.now() - EVICT_GRACE_MS;
+        let dirtyAudio = false;
+        let dirtyHls = false;
+        let total = 0;
+
+        interface Candidate {
+            bytes: number;
+            lastUsed: number;
+            remove: () => void;
+        }
+        const candidates: Candidate[] = [];
+
+        for (const [urn, entry] of this.audioIndex) {
+            const filePath = path.join(this.audioDir, entry.file);
+            if (!fs.existsSync(filePath)) continue;
+            total += entry.bytes;
+            const ts = entry.lastUsed ?? entry.savedAt ?? 0;
+            if (ts > graceThreshold) continue;
+            candidates.push({
+                bytes: entry.bytes,
+                lastUsed: ts,
+                remove: () => {
+                    try {
+                        fs.rmSync(filePath, { force: true });
+                    } catch {}
+                    this.audioIndex.delete(urn);
+                    dirtyAudio = true;
+                },
+            });
+        }
+
+        for (const [urn, entry] of this.hlsIndex) {
+            const dir = path.join(this.hlsDir, hlsFolderName(urn));
+            if (!fs.existsSync(dir)) continue;
+            const bytes = dirSize(dir);
+            total += bytes;
+            const ts = entry.lastUsed ?? entry.savedAt ?? 0;
+            if (ts > graceThreshold) continue;
+            candidates.push({
+                bytes,
+                lastUsed: ts,
+                remove: () => {
+                    try {
+                        fs.rmSync(dir, { recursive: true, force: true });
+                    } catch {}
+                    try {
+                        fs.rmSync(path.join(this.apiDir, entry.file), { force: true });
+                    } catch {}
+                    this.hlsIndex.delete(urn);
+                    dirtyHls = true;
+                },
+            });
+        }
+
+        try {
+            for (const file of fs.readdirSync(this.artDir)) {
+                const filePath = path.join(this.artDir, file);
+                try {
+                    const stat = fs.statSync(filePath);
+                    if (!stat.isFile()) continue;
+                    total += stat.size;
+                    if (stat.mtimeMs > graceThreshold) continue;
+                    candidates.push({
+                        bytes: stat.size,
+                        lastUsed: stat.mtimeMs,
+                        remove: () => {
+                            try {
+                                fs.rmSync(filePath, { force: true });
+                            } catch {}
+                        },
+                    });
+                } catch {
+                    // skip vanished files
+                }
+            }
+        } catch {
+            // art dir missing is fine
+        }
+
+        if (total <= limit) {
+            if (dirtyAudio) this.saveAudioIndex();
+            if (dirtyHls) this.saveHlsIndex();
+            return;
+        }
+
+        candidates.sort((a, b) => a.lastUsed - b.lastUsed);
+        const target = Math.floor(limit * 0.9);
+        let removed = 0;
+        let freed = 0;
+        for (const candidate of candidates) {
+            if (total <= target) break;
+            candidate.remove();
+            total -= candidate.bytes;
+            removed++;
+            freed += candidate.bytes;
+        }
+        if (removed > 0) {
+            console.log(`[cache] evicted ${removed} items, freed ${(freed / 1048576).toFixed(1)} MB`);
+        }
+        if (dirtyAudio) this.saveAudioIndex();
+        if (dirtyHls) this.saveHlsIndex();
+    }
+
     /** Last track info seen by the audio monitor — for quick diagnosis. */
     noteTrackInfo(info: any): void {
         try {
@@ -728,6 +1321,24 @@ function mkdirRecursive(dir: string) {
     }
 }
 
+/** Recursive directory size in bytes; missing dirs count as zero. */
+function dirSize(dir: string): number {
+    let sum = 0;
+    try {
+        for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+            try {
+                const filePath = path.join(dir, entry.name);
+                sum += entry.isDirectory() ? dirSize(filePath) : fs.statSync(filePath).size;
+            } catch {
+                // skip vanished entries
+            }
+        }
+    } catch {
+        return 0;
+    }
+    return sum;
+}
+
 const REQUEST_HEADERS = {
     'User-Agent':
         'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
@@ -738,26 +1349,22 @@ const REQUEST_HEADERS = {
 
 function httpsGet(url: string, extraHeaders: Record<string, string> = {}): Promise<Buffer> {
     return new Promise((resolve, reject) => {
-        const req = https.get(
-            url,
-            { headers: { ...REQUEST_HEADERS, ...extraHeaders }, timeout: 30000 },
-            (res) => {
-                if (res.statusCode && res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) {
-                    res.resume();
-                    httpsGet(res.headers.location, extraHeaders).then(resolve, reject);
-                    return;
-                }
-                if (res.statusCode !== 200) {
-                    res.resume();
-                    reject(new Error(`HTTP ${res.statusCode}`));
-                    return;
-                }
-                const chunks: Buffer[] = [];
-                res.on('data', (chunk: Buffer) => chunks.push(chunk));
-                res.on('end', () => resolve(Buffer.concat(chunks)));
-                res.on('error', reject);
-            },
-        );
+        const req = https.get(url, { headers: { ...REQUEST_HEADERS, ...extraHeaders }, timeout: 30000 }, (res) => {
+            if (res.statusCode && res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) {
+                res.resume();
+                httpsGet(res.headers.location, extraHeaders).then(resolve, reject);
+                return;
+            }
+            if (res.statusCode !== 200) {
+                res.resume();
+                reject(new Error(`HTTP ${res.statusCode}`));
+                return;
+            }
+            const chunks: Buffer[] = [];
+            res.on('data', (chunk: Buffer) => chunks.push(chunk));
+            res.on('end', () => resolve(Buffer.concat(chunks)));
+            res.on('error', reject);
+        });
         req.on('timeout', () => {
             req.destroy(new Error('timeout'));
         });

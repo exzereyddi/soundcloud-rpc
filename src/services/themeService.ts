@@ -170,14 +170,14 @@ export class ThemeService {
     }
 
     private setupIpcHandlers(): void {
-    ipcMain.handle('get-custom-themes', () => {
-        return Array.from(this.customThemes.values()).map((theme) => ({
-            name: theme.name,
-            displayName: theme.metadata.name || theme.name,
-            filePath: theme.filePath,
-            metadata: theme.metadata,
-        }));
-    });
+        ipcMain.handle('get-custom-themes', () => {
+            return Array.from(this.customThemes.values()).map((theme) => ({
+                name: theme.name,
+                displayName: theme.metadata.name || theme.name,
+                filePath: theme.filePath,
+                metadata: theme.metadata,
+            }));
+        });
 
         ipcMain.handle('get-current-custom-theme', () => {
             return this.currentCustomTheme;

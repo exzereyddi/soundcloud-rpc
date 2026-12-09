@@ -8,7 +8,7 @@
     <body>
         <div class="custom-header">
             <div class="navigation-controls">
-                <div class="nav-button" id="back-btn" title="Go Back">
+                <div class="nav-button" id="back-btn" title="Go Back" data-i18n-title="navBack">
                     <svg width="16" height="16" viewBox="0 0 16 16">
                         <path
                             d="M10.5 3L5.5 8l5 5"
@@ -20,7 +20,7 @@
                         />
                     </svg>
                 </div>
-                <div class="nav-button" id="forward-btn" title="Go Forward">
+                <div class="nav-button" id="forward-btn" title="Go Forward" data-i18n-title="navForward">
                     <svg width="16" height="16" viewBox="0 0 16 16">
                         <path
                             d="M5.5 3L10.5 8l-5 5"
@@ -32,7 +32,7 @@
                         />
                     </svg>
                 </div>
-                <div class="nav-button" id="refresh-btn" title="Refresh Page">
+                <div class="nav-button" id="refresh-btn" title="Refresh Page" data-i18n-title="navRefresh">
                     <svg class="refresh-icon" width="16" height="16" viewBox="0 0 16 16">
                         <path
                             d="M13.5 8a5.5 5.5 0 0 1-11 0 5.5 5.5 0 0 1 9.5-3.7"
@@ -62,7 +62,7 @@
                     </svg>
                 </div>
             </div>
-            <div class="title-bar" title="Double click to maximize/restore"></div>
+            <div class="title-bar" title="Double click to maximize/restore" data-i18n-title="titleBarHint"></div>
             <div class="window-controls">
                 <div class="control-group windows-controls">
                     <button
@@ -70,6 +70,7 @@
                         id="minimize-btn"
                         title="Minimize"
                         aria-label="Minimize"
+                        data-i18n-title="windowMinimize"
                         type="button"
                     >
                         <span class="icon-glyph" aria-hidden="true"></span>
@@ -79,11 +80,19 @@
                         id="maximize-btn"
                         title="Maximize"
                         aria-label="Maximize"
+                        data-i18n-title="windowMaximize"
                         type="button"
                     >
                         <span class="icon-glyph" aria-hidden="true"></span>
                     </button>
-                    <button class="control close" id="close-btn" title="Close" aria-label="Close" type="button">
+                    <button
+                        class="control close"
+                        id="close-btn"
+                        title="Close"
+                        aria-label="Close"
+                        data-i18n-title="windowClose"
+                        type="button"
+                    >
                         <span class="icon-glyph" aria-hidden="true"></span>
                     </button>
                 </div>

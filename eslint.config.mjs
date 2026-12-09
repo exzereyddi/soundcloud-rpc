@@ -29,5 +29,17 @@ export default defineConfig([
         languageOptions: {
             parser: tsParser,
         },
+
+        rules: {
+            // Electron main process code from upstream mixes CJS require() on purpose
+            '@typescript-eslint/no-require-imports': 'off',
+            // declare global { namespace NodeJS {...} } augmentation in main.ts
+            '@typescript-eslint/no-namespace': 'off',
+            // electron-store and IPC payloads are typed as any throughout the codebase
+            '@typescript-eslint/no-explicit-any': 'off',
+            // intentional empty catch blocks are used as "best-effort" markers
+            'no-empty': ['error', { allowEmptyCatch: true }],
+            '@typescript-eslint/no-unused-vars': ['error', { argsIgnorePattern: '^_', varsIgnorePattern: '^_' }],
+        },
     },
 ]);
