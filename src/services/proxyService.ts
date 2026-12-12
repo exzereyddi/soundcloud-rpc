@@ -1,11 +1,6 @@
 import { BrowserWindow } from 'electron';
 import type ElectronStore = require('electron-store');
 
-interface ProxyData {
-    user: string;
-    password: string;
-}
-
 export class ProxyService {
     private window: BrowserWindow;
     private store: ElectronStore;
@@ -36,17 +31,6 @@ export class ProxyService {
         } else {
             await this.window.webContents.session.setProxy({ mode: 'direct' });
         }
-    }
-
-    handleAuth(_: Electron.AuthInfo): { username: string; password: string } {
-        if (!this.store.get('proxyEnabled')) {
-            return { username: '', password: '' };
-        }
-        const proxyData = this.store.get('proxyData') as ProxyData | undefined;
-        return {
-            username: proxyData?.user || '',
-            password: proxyData?.password || '',
-        };
     }
 
     transformKey(key: string): string {

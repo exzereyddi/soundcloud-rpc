@@ -58,12 +58,28 @@ interface HlsEntry {
     lastUsed?: number;
 }
 
+/** One cached artwork file, keyed by sha256(url) in the art index. */
+interface ArtEntry {
+    file: string;
+    bytes: number;
+    savedAt: number;
+    lastUsed: number;
+}
+
 /** One cached track as shown on the offline page. */
 export interface OfflineTrack {
     urn: string;
     kind: 'audio' | 'hls';
     url: string;
     savedAt: number;
+}
+
+/**
+ * Cooperative cancellation for background prefetch downloads.
+ * Playback-triggered fetches never pass a token, so their behaviour is unchanged.
+ */
+export interface PrefetchToken {
+    cancelled: boolean;
 }
 
 /** Paths that never represent a playable track (permalink second segment). */
@@ -97,6 +113,9 @@ const DEFAULT_CACHE_MAX_MB = 2048;
 /** Freshly cached files are never evicted within this window. */
 const EVICT_GRACE_MS = 10 * 60 * 1000;
 
+/** Thrown inside a download when its prefetch token gets cancelled (never logged as an error). */
+const PREFETCH_CANCELLED = 'prefetch cancelled';
+
 /** Files whose permalink path looks like a SoundCloud track page. */
 export function trackPermalinkPath(url: string): string | null {
     try {
@@ -125,6 +144,51 @@ export function apiCacheKey(u: URL, dropParams: ReadonlySet<string> = API_DROP_P
 /** Folder name used for a track's HLS cache. */
 export function hlsFolderName(urn: string): string {
     return 'h_' + urn.replace(/[^A-Za-z0-9._-]/g, '_');
+}
+
+/** sha256 hex digest of an artwork URL — the stable cache key. */
+export function artHash(url: string): string {
+    return crypto.createHash('sha256').update(url).digest('hex');
+}
+
+/** File extension for a cached artwork, taken from the URL pathname (safe subset only). */
+export function artExt(url: string): string {
+    let ext = '';
+    try {
+        ext = path.extname(new URL(url).pathname);
+    } catch {
+        ext = '';
+    }
+    return /^\.[A-Za-z0-9]{1,12}$/.test(ext) ? ext : '.jpg';
+}
+
+/**
+ * Sharded location inside art/: `<2 hex chars>/<full sha256><ext>`.
+ * The hash keeps names free of URL-unsafe characters and collision-proof,
+ * the two-char shard folder keeps directories from growing unbounded.
+ */
+export function artRelPath(url: string): string {
+    const hash = artHash(url);
+    return `${hash.slice(0, 2)}/${hash}${artExt(url)}`;
+}
+
+/** Flat pre-sharding file name older versions used: `<sha256><ext>`. */
+export function legacyArtRelPath(url: string): string {
+    return artHash(url) + artExt(url);
+}
+
+/**
+ * Atomic artwork write: bytes land in a `.tmp` next to the target and are
+ * renamed into place, so readers never observe a half-written image.
+ */
+export function writeArtAtomic(artDir: string, rel: string, buffer: Buffer): string {
+    const abs = path.join(artDir, rel);
+    const dir = path.dirname(abs);
+    if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
+    const tmp = abs + '.tmp';
+    fs.writeFileSync(tmp, buffer);
+    fs.renameSync(tmp, abs);
+    return abs;
 }
 
 /** api-v2 GET endpoints that are safe to pre-save (list pages, not personal/live data). */
@@ -177,10 +241,12 @@ export class CacheService {
     private audioIndexFile: string;
     private apiIndexFile: string;
     private hlsIndexFile: string;
+    private artIndexFile: string;
     private playedFile: string;
     private audioIndex = new Map<string, AudioEntry>();
     private apiIndex = new Map<string, string>();
     private hlsIndex = new Map<string, HlsEntry>();
+    private artIndex = new Map<string, ArtEntry>();
     private pendingApi = new Set<string>();
     private pendingHls = new Set<string>();
     private pendingAudio = new Set<string>();
@@ -190,7 +256,10 @@ export class CacheService {
     private playedUrlsFile: string;
     private playedUrlsSaveTimer: ReturnType<typeof setTimeout> | null = null;
     private playedSaveTimer: ReturnType<typeof setTimeout> | null = null;
+    private artSaveTimer: ReturnType<typeof setTimeout> | null = null;
     private lastPlayedUrn: string | null = null;
+    /** Protocol of the media stream the player asked for last — a prefetch should match it. */
+    private lastMediaKind: 'progressive' | 'hls' | null = null;
     private evictTimer: ReturnType<typeof setTimeout> | null = null;
     private stats: Stats = {
         mediaSeen: 0,
@@ -220,6 +289,7 @@ export class CacheService {
         this.audioIndexFile = path.join(this.baseDir, 'audio-index.json');
         this.apiIndexFile = path.join(this.baseDir, 'api-index.json');
         this.hlsIndexFile = path.join(this.baseDir, 'hls-index.json');
+        this.artIndexFile = path.join(this.baseDir, 'art-index.json');
         this.playedFile = path.join(this.baseDir, 'played.json');
         this.playedUrlsFile = path.join(this.baseDir, 'played-urls.json');
         this.statsFile = path.join(this.baseDir, 'stats.json');
@@ -231,6 +301,7 @@ export class CacheService {
             this.loadAudioIndex();
             this.loadApiIndex();
             this.loadHlsIndex();
+            this.loadArtIndex();
             this.repairBrokenHlsCaches();
             this.enforceLimit();
             this.loadPlayed();
@@ -282,6 +353,73 @@ export class CacheService {
         } catch (error) {
             console.error('[cache] failed to save hls index:', error);
         }
+    }
+
+    /** Tolerant load: corrupt or foreign art-index.json must never break startup. */
+    private loadArtIndex() {
+        try {
+            if (fs.existsSync(this.artIndexFile)) {
+                const raw = JSON.parse(fs.readFileSync(this.artIndexFile, 'utf-8'));
+                if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+                    const entries: Array<[string, ArtEntry]> = [];
+                    for (const [key, value] of Object.entries(raw)) {
+                        const v = value as Partial<ArtEntry>;
+                        if (!/^[0-9a-f]{64}$/.test(key) || !v || typeof v !== 'object' || typeof v.file !== 'string') {
+                            continue;
+                        }
+                        const savedAt = typeof v.savedAt === 'number' ? v.savedAt : 0;
+                        entries.push([
+                            key,
+                            {
+                                file: v.file,
+                                bytes: typeof v.bytes === 'number' ? v.bytes : 0,
+                                savedAt,
+                                lastUsed: typeof v.lastUsed === 'number' ? v.lastUsed : savedAt,
+                            },
+                        ]);
+                    }
+                    this.artIndex = new Map(entries);
+                }
+            }
+        } catch (error) {
+            console.error('[cache] failed to load art index:', error);
+            this.artIndex = new Map();
+        }
+    }
+
+    private saveArtIndex() {
+        try {
+            fs.writeFileSync(this.artIndexFile, JSON.stringify(Object.fromEntries(this.artIndex), null, 1));
+        } catch (error) {
+            console.error('[cache] failed to save art index:', error);
+        }
+    }
+
+    /** Artwork reads only touch memory; the JSON write lands a moment later. */
+    private scheduleArtIndexSave() {
+        if (this.artSaveTimer) clearTimeout(this.artSaveTimer);
+        this.artSaveTimer = setTimeout(() => {
+            this.artSaveTimer = null;
+            this.saveArtIndex();
+        }, 5000);
+    }
+
+    /** Records/refreshes an index entry for a resolved artwork file (no disk I/O besides one stat). */
+    private touchArt(hash: string, rel: string, abs: string): void {
+        const entry = this.artIndex.get(hash);
+        const now = Date.now();
+        if (entry) {
+            entry.lastUsed = now;
+        } else {
+            let bytes = 0;
+            try {
+                bytes = fs.statSync(abs).size;
+            } catch {
+                // stat is best-effort; bytes are only diagnostics
+            }
+            this.artIndex.set(hash, { file: rel, bytes, savedAt: now, lastUsed: now });
+        }
+        this.scheduleArtIndexSave();
     }
 
     /** Old cached playlists kept original signed URLs inside #EXT-X-MAP -> unplayable. Drop them. */
@@ -433,7 +571,12 @@ export class CacheService {
                         },
                     });
                 }
-                if (!id || !/^[A-Za-z0-9._:-]+$/.test(id)) {
+                // art ids are sharded ("ab/<hash><ext>"); legacy flat names stay valid too
+                const idOk =
+                    host === 'art'
+                        ? /^[A-Za-z0-9._/-]+$/.test(id) && !id.includes('..') && !id.includes('//')
+                        : /^[A-Za-z0-9._:-]+$/.test(id);
+                if (!id || !idOk) {
                     return new Response(null, { status: 400 });
                 }
                 const filePath =
@@ -532,9 +675,12 @@ export class CacheService {
                     if (urn.startsWith('soundcloud:tracks:')) {
                         this.markPlayed(urn);
                     }
+                    const isProgressive = u.pathname.includes('/stream/progressive');
+                    const isHls = u.pathname.includes('/stream/hls');
+                    // remember the protocol the player itself uses so a prefetch can match it
+                    if (isProgressive) this.lastMediaKind = 'progressive';
+                    else if (isHls) this.lastMediaKind = 'hls';
                     if (this.store.get('cacheAudioEnabled', true)) {
-                        const isProgressive = u.pathname.includes('/stream/progressive');
-                        const isHls = u.pathname.includes('/stream/hls');
                         if (isProgressive) {
                             const entry = this.audioIndex.get(urn);
                             if (entry && fs.existsSync(path.join(this.audioDir, entry.file))) {
@@ -593,16 +739,14 @@ export class CacheService {
                     if (isArt) {
                         this.stats.artSeen++;
                         this.statsDirty = true;
-                        const hash = crypto.createHash('sha256').update(url).digest('hex');
-                        const ext = path.extname(u.pathname) || '.jpg';
-                        const fileName = hash + ext;
-                        const filePath = path.join(this.artDir, fileName);
-                        if (fs.existsSync(filePath)) {
+                        const cached = this.resolveArt(url);
+                        if (cached) {
                             this.stats.artRedirected++;
                             this.statsDirty = true;
-                            return callback({ redirectURL: `sc-cache://art/${fileName}` });
+                            const rel = path.relative(this.artDir, cached).split(path.sep).join('/');
+                            return callback({ redirectURL: `sc-cache://art/${rel}` });
                         }
-                        this.fetchArtAsync(url, filePath);
+                        this.fetchArtAsync(url);
                         return callback({});
                     }
                 }
@@ -684,15 +828,17 @@ export class CacheService {
     /**
      * Mirrors an HLS stream: playlist + all segments go to disk,
      * the playlist gets rewritten onto the sc-cache://hls scheme.
+     * Resolves true once the cache entry is stored, false on failure/cancel.
      */
-    private fetchHlsAsync(urn: string, mediaUrl: string) {
-        if (this.pendingHls.has(urn) || this.hlsIndex.has(urn)) return;
+    private fetchHlsAsync(urn: string, mediaUrl: string, token?: PrefetchToken): Promise<boolean> {
+        if (this.pendingHls.has(urn) || this.hlsIndex.has(urn)) return Promise.resolve(false);
         this.pendingHls.add(urn);
-        (async () => {
+        return (async (): Promise<boolean> => {
             const folder = hlsFolderName(urn);
             const tmpDir = path.join(this.hlsDir, folder + '.tmp');
             const finalDir = path.join(this.hlsDir, folder);
             try {
+                if (token?.cancelled) throw new Error(PREFETCH_CANCELLED);
                 const info = (await httpClientJson(mediaUrl, { Accept: 'application/json' })) as {
                     type?: string;
                     url?: string;
@@ -701,18 +847,21 @@ export class CacheService {
                     this.logError(`hls payload dump ${urn}: ${JSON.stringify(info).slice(0, 400)}`);
                     throw new Error('not an hls payload');
                 }
+                if (token?.cancelled) throw new Error(PREFETCH_CANCELLED);
                 const playlistText = (await httpGetBuffer(info.url)).toString('utf-8');
 
                 // Encrypted playlists are NOT cached (DRM-ish, key URLs expire)
                 if (/#EXT-X-KEY:METHOD=(?!NONE)/i.test(playlistText)) {
                     throw new Error('encrypted playlist, skipping');
                 }
+                if (token?.cancelled) throw new Error(PREFETCH_CANCELLED);
 
                 mkdirRecursive(tmpDir);
                 const lines = playlistText.split(/\r?\n/);
                 const out: string[] = [];
                 let segmentIndex = 0;
                 for (const rawLine of lines) {
+                    if (token?.cancelled) throw new Error(PREFETCH_CANCELLED);
                     const line = rawLine.trim();
                     // fMP4 init segment hides inside the EXT-X-MAP tag — download and rewrite it too,
                     // otherwise the player fetches the original signed URL which expires -> endless buffering
@@ -758,30 +907,37 @@ export class CacheService {
                 this.stats.hlsFetched++;
                 this.statsDirty = true;
                 this.scheduleEviction();
+                return true;
             } catch (error) {
                 try {
                     if (fs.existsSync(tmpDir)) fs.rmSync(tmpDir, { recursive: true, force: true });
                 } catch {
                     // ignore cleanup errors
                 }
-                this.logError(`hls ${urn}: ${(error as Error).message}`);
+                if ((error as Error).message !== PREFETCH_CANCELLED) {
+                    this.logError(`hls ${urn}: ${(error as Error).message}`);
+                }
+                return false;
             } finally {
                 this.pendingHls.delete(urn);
             }
         })();
     }
 
-    private fetchProgressiveAsync(urn: string, mediaUrl: string) {
-        if (this.pendingAudio.has(urn) || this.audioIndex.has(urn)) return;
+    private fetchProgressiveAsync(urn: string, mediaUrl: string, token?: PrefetchToken): Promise<boolean> {
+        if (this.pendingAudio.has(urn) || this.audioIndex.has(urn)) return Promise.resolve(false);
         this.pendingAudio.add(urn);
-        (async () => {
+        return (async (): Promise<boolean> => {
             try {
+                if (token?.cancelled) return false;
                 const data = (await httpClientJson(mediaUrl, { Accept: 'application/json' })) as {
                     url?: string;
                 };
                 if (!data?.url) throw new Error('progressive payload missing url');
+                if (token?.cancelled) return false;
                 const buffer = await httpGetBuffer(data.url);
                 if (buffer.length < 1024) throw new Error(`audio too small (${buffer.length}b)`);
+                if (token?.cancelled) return false;
                 const fileName = urn.replace(/[^A-Za-z0-9:_-]/g, '_') + '.mp3';
                 fs.writeFileSync(path.join(this.audioDir, fileName), buffer);
                 this.audioIndex.set(urn, {
@@ -793,31 +949,42 @@ export class CacheService {
                 this.stats.audioFetched++;
                 this.statsDirty = true;
                 this.scheduleEviction();
+                return true;
             } catch (error) {
-                this.logError(`audio ${urn}: ${(error as Error).message}`);
+                if ((error as Error).message !== PREFETCH_CANCELLED) {
+                    this.logError(`audio ${urn}: ${(error as Error).message}`);
+                }
+                return false;
             } finally {
                 this.pendingAudio.delete(urn);
             }
         })();
     }
 
-    private fetchArtAsync(url: string, filePath: string) {
-        this.pendingArt.add(filePath);
+    private fetchArtAsync(url: string) {
+        const rel = artRelPath(url);
+        if (this.pendingArt.has(rel)) return;
+        this.pendingArt.add(rel);
         (async () => {
             try {
                 const buffer = await httpGetBuffer(url);
                 if (buffer.length < 100 || buffer.length > 12 * 1024 * 1024) return;
                 if (!looksLikeImage(buffer)) throw new Error(`not an image (${buffer.length}b)`);
-                const tmp = filePath + '.tmp';
-                fs.writeFileSync(tmp, buffer);
-                fs.renameSync(tmp, filePath);
+                writeArtAtomic(this.artDir, rel, buffer);
+                this.artIndex.set(artHash(url), {
+                    file: rel,
+                    bytes: buffer.length,
+                    savedAt: Date.now(),
+                    lastUsed: Date.now(),
+                });
+                this.scheduleArtIndexSave();
                 this.stats.artFetched++;
                 this.statsDirty = true;
                 this.scheduleEviction();
             } catch (error) {
                 this.logError(`art ${(error as Error).message} <- ${url.slice(0, 100)}`);
             } finally {
-                this.pendingArt.delete(filePath);
+                this.pendingArt.delete(rel);
             }
         })();
     }
@@ -850,11 +1017,14 @@ export class CacheService {
         if (this.statsTimer) clearInterval(this.statsTimer);
         if (this.playedSaveTimer) clearTimeout(this.playedSaveTimer);
         if (this.playedUrlsSaveTimer) clearTimeout(this.playedUrlsSaveTimer);
+        if (this.artSaveTimer) clearTimeout(this.artSaveTimer);
+        this.artSaveTimer = null;
         if (this.evictTimer) clearTimeout(this.evictTimer);
         this.flushPlayed();
         this.flushPlayedUrls();
         this.saveAudioIndex();
         this.saveHlsIndex();
+        this.saveArtIndex();
         this.writeStats();
     }
 
@@ -862,26 +1032,43 @@ export class CacheService {
         return this.stats;
     }
 
+    /**
+     * Disk path of a cached artwork URL, or null.
+     * Probes the sharded sha256 path first; a pre-sharding flat file is
+     * migrated (renamed) into its shard in place, or served from the old
+     * location when the rename cannot happen. Pure sync fs probes — no JSON
+     * reads/writes on this path, so it never blocks the renderer.
+     */
+    private resolveArt(url: string): string | null {
+        const hash = artHash(url);
+        const rel = artRelPath(url);
+        const abs = path.join(this.artDir, rel);
+        if (fs.existsSync(abs)) {
+            this.touchArt(hash, rel, abs);
+            return abs;
+        }
+        const legacyAbs = path.join(this.artDir, legacyArtRelPath(url));
+        if (!fs.existsSync(legacyAbs)) return null;
+        try {
+            const dir = path.dirname(abs);
+            if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
+            fs.renameSync(legacyAbs, abs);
+            this.touchArt(hash, rel, abs);
+            return abs;
+        } catch {
+            return legacyAbs;
+        }
+    }
+
     /** Returns a local cache file path for an artwork URL, if cached. */
     getArtPath(url: string): string | null {
         try {
             const u = new URL(url);
             if (!u.pathname.includes('/artworks') && !u.pathname.includes('/avatars')) return null;
-            const ext = path.extname(u.pathname) || '.jpg';
-            const filePath = path.join(this.artDir, crypto.createHash('sha256').update(url).digest('hex') + ext);
-            return fs.existsSync(filePath) ? filePath : null;
+            return this.resolveArt(url);
         } catch {
             return null;
         }
-    }
-
-    /** List of cached audio files (urn -> file) for the offline player. */
-    getAudioList(): Array<{ urn: string; file: string }> {
-        const out: Array<{ urn: string; file: string }> = [];
-        for (const [urn, entry] of this.audioIndex) {
-            out.push({ urn, file: entry.file });
-        }
-        return out;
     }
 
     /** Everything the offline page can play, newest first, capped. */
@@ -977,9 +1164,7 @@ export class CacheService {
         entries.sort((a, b) => b.savedAt - a.savedAt);
         let artCount = 0;
         let apiCount = 0;
-        try {
-            artCount = fs.readdirSync(this.artDir).filter((f) => !f.endsWith('.tmp')).length;
-        } catch {}
+        artCount = countFiles(this.artDir);
         try {
             apiCount = fs.readdirSync(this.apiDir).filter((f) => f.endsWith('.json')).length;
         } catch {}
@@ -993,6 +1178,56 @@ export class CacheService {
     /** True while a background fetch for that urn is still running. */
     isFetchPending(urn: string): boolean {
         return this.pendingAudio.has(urn) || this.pendingHls.has(urn);
+    }
+
+    /** Protocol of the last media stream the player requested (null until the first media request). */
+    getLastMediaKind(): 'progressive' | 'hls' | null {
+        return this.lastMediaKind;
+    }
+
+    /** True when a playable cache entry for the urn exists on disk (index entry + file). */
+    isTrackCached(urn: string): boolean {
+        const audio = this.audioIndex.get(urn);
+        if (audio && fs.existsSync(path.join(this.audioDir, audio.file))) return true;
+        const hls = this.hlsIndex.get(urn);
+        if (hls && fs.existsSync(path.join(this.hlsDir, hlsFolderName(urn), 'playlist.m3u8'))) return true;
+        return false;
+    }
+
+    /** True while the whole cache directory still fits under cacheMaxMB (LRU reclaims the rest anyway). */
+    hasCacheRoom(): boolean {
+        try {
+            return dirSize(this.baseDir) < this.resolveLimitMb() * 1024 * 1024;
+        } catch {
+            return true;
+        }
+    }
+
+    /**
+     * Entry point for prefetching a track into the cache with the exact same
+     * on-disk format playback later reads (audio/<urn>.mp3 or hls/<folder>).
+     * Dedupes against the indexes and the in-flight pending sets; a stale index
+     * entry (file deleted by hand) is dropped so the download can proceed.
+     */
+    async prefetchAudio(
+        urn: string,
+        kind: 'progressive' | 'hls',
+        mediaUrl: string,
+        token?: PrefetchToken,
+    ): Promise<boolean> {
+        if (this.isTrackCached(urn)) return true;
+        const audio = this.audioIndex.get(urn);
+        if (audio && !fs.existsSync(path.join(this.audioDir, audio.file))) {
+            this.audioIndex.delete(urn);
+            this.saveAudioIndex();
+        }
+        const hls = this.hlsIndex.get(urn);
+        if (hls && !fs.existsSync(path.join(this.hlsDir, hlsFolderName(urn), 'playlist.m3u8'))) {
+            this.hlsIndex.delete(urn);
+            this.saveHlsIndex();
+        }
+        if (kind === 'progressive') return this.fetchProgressiveAsync(urn, mediaUrl, token);
+        return this.fetchHlsAsync(urn, mediaUrl, token);
     }
 
     /**
@@ -1056,10 +1291,6 @@ export class CacheService {
             this.playedUrlsSaveTimer = null;
             this.flushPlayedUrls();
         }, 5000);
-    }
-
-    getPlayedUrls(): string[] {
-        return Object.keys(this.playedUrls);
     }
 
     /**
@@ -1138,9 +1369,11 @@ export class CacheService {
         this.audioIndex.clear();
         this.apiIndex.clear();
         this.hlsIndex.clear();
+        this.artIndex.clear();
         this.saveAudioIndex();
         this.saveApiIndex();
         this.saveHlsIndex();
+        this.saveArtIndex();
     }
 
     /** Total size of the whole cache directory in bytes. */
@@ -1188,16 +1421,22 @@ export class CacheService {
      * cacheMaxMB, the least recently used entries are deleted until we are
      * back under 90% of the limit. Files younger than EVICT_GRACE_MS are safe.
      */
-    enforceLimit(): void {
+    /** Clamped cacheMaxMB setting (50..51200), normalized back into the store. */
+    private resolveLimitMb(): number {
         const parsed = parseInt(String(this.store.get('cacheMaxMB', DEFAULT_CACHE_MAX_MB)), 10);
         const limitMb = Number.isFinite(parsed) ? Math.min(51200, Math.max(50, parsed)) : DEFAULT_CACHE_MAX_MB;
         if (String(this.store.get('cacheMaxMB', DEFAULT_CACHE_MAX_MB)) !== String(limitMb)) {
             this.store.set('cacheMaxMB', limitMb);
         }
-        const limit = limitMb * 1024 * 1024;
+        return limitMb;
+    }
+
+    enforceLimit(): void {
+        const limit = this.resolveLimitMb() * 1024 * 1024;
         const graceThreshold = Date.now() - EVICT_GRACE_MS;
         let dirtyAudio = false;
         let dirtyHls = false;
+        let dirtyArt = false;
         let total = 0;
 
         interface Candidate {
@@ -1249,34 +1488,53 @@ export class CacheService {
             });
         }
 
-        try {
-            for (const file of fs.readdirSync(this.artDir)) {
-                const filePath = path.join(this.artDir, file);
+        // artwork: recursive walk over shard folders, LRU by indexed lastUsed (mtime fallback)
+        const walkArt = (dir: string): void => {
+            let entries: fs.Dirent[];
+            try {
+                entries = fs.readdirSync(dir, { withFileTypes: true });
+            } catch {
+                return;
+            }
+            for (const dirent of entries) {
+                const filePath = path.join(dir, dirent.name);
+                if (dirent.isDirectory()) {
+                    walkArt(filePath);
+                    continue;
+                }
+                if (!dirent.isFile()) continue;
                 try {
                     const stat = fs.statSync(filePath);
-                    if (!stat.isFile()) continue;
                     total += stat.size;
-                    if (stat.mtimeMs > graceThreshold) continue;
+                    const match = /^([0-9a-f]{64})\.[A-Za-z0-9]{1,12}$/.exec(dirent.name);
+                    const hash = match ? match[1] : null;
+                    const indexed = hash ? this.artIndex.get(hash) : undefined;
+                    const lastUsed = indexed?.lastUsed ?? stat.mtimeMs;
+                    if (lastUsed > graceThreshold) continue;
                     candidates.push({
                         bytes: stat.size,
-                        lastUsed: stat.mtimeMs,
+                        lastUsed,
                         remove: () => {
                             try {
                                 fs.rmSync(filePath, { force: true });
                             } catch {}
+                            if (hash) {
+                                this.artIndex.delete(hash);
+                                dirtyArt = true;
+                            }
                         },
                     });
                 } catch {
                     // skip vanished files
                 }
             }
-        } catch {
-            // art dir missing is fine
-        }
+        };
+        walkArt(this.artDir);
 
         if (total <= limit) {
             if (dirtyAudio) this.saveAudioIndex();
             if (dirtyHls) this.saveHlsIndex();
+            if (dirtyArt) this.scheduleArtIndexSave();
             return;
         }
 
@@ -1296,6 +1554,7 @@ export class CacheService {
         }
         if (dirtyAudio) this.saveAudioIndex();
         if (dirtyHls) this.saveHlsIndex();
+        if (dirtyArt) this.scheduleArtIndexSave();
     }
 
     /** Last track info seen by the audio monitor — for quick diagnosis. */
@@ -1337,6 +1596,26 @@ function dirSize(dir: string): number {
         return 0;
     }
     return sum;
+}
+
+/** Recursive count of files (skips .tmp writes in progress); missing dirs count as zero. */
+function countFiles(dir: string): number {
+    let count = 0;
+    let entries: fs.Dirent[];
+    try {
+        entries = fs.readdirSync(dir, { withFileTypes: true });
+    } catch {
+        return 0;
+    }
+    for (const entry of entries) {
+        try {
+            if (entry.isDirectory()) count += countFiles(path.join(dir, entry.name));
+            else if (entry.isFile() && !entry.name.endsWith('.tmp')) count++;
+        } catch {
+            // skip vanished entries
+        }
+    }
+    return count;
 }
 
 const REQUEST_HEADERS = {

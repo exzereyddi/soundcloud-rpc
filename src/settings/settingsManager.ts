@@ -929,6 +929,14 @@ export class SettingsManager {
                 </div>
                 <div class="description" data-i18n="cacheAudioDescription">${this.translationService.translate('cacheAudioDescription')}</div>
                 <div class="setting-item">
+                    <span data-i18n="prefetchNext">${this.translationService.translate('prefetchNext')}</span>
+                    <label class="toggle">
+                        <input type="checkbox" id="prefetchNextEnabled" ${this.store.get('prefetchNextEnabled', true) ? 'checked' : ''}>
+                        <span class="slider"></span>
+                    </label>
+                </div>
+                <div class="description" data-i18n="prefetchNextDescription">${this.translationService.translate('prefetchNextDescription')}</div>
+                <div class="setting-item">
                     <span data-i18n="cacheArt">${this.translationService.translate('cacheArt')}</span>
                     <label class="toggle">
                         <input type="checkbox" id="cacheArtEnabled" ${this.store.get('cacheArtEnabled', true) ? 'checked' : ''}>
@@ -993,6 +1001,36 @@ export class SettingsManager {
                     <input type="text" class="textInput" id="lanApiPort" value="${this.store.get('lanApiPort', '7345')}" style="width: 90px">
                 </div>
                 <div class="description" data-i18n="lanApiDescription">${this.translationService.translate('lanApiDescription')}</div>
+                <div class="setting-item">
+                    <span data-i18n="lyricsEnabled">${this.translationService.translate('lyricsEnabled')}</span>
+                    <label class="toggle">
+                        <input type="checkbox" id="lyricsEnabled" ${this.store.get('lyricsEnabled', false) ? 'checked' : ''}>
+                        <span class="slider"></span>
+                    </label>
+                </div>
+                <div class="description" data-i18n="lyricsDescription">${this.translationService.translate('lyricsDescription')}</div>
+                <div class="setting-item">
+                    <span data-i18n="lyricsOpacity">${this.translationService.translate('lyricsOpacity')}</span>
+                    <input type="range" id="lyricsOpacity" min="20" max="100" step="5" value="${this.store.get('lyricsOpacity', 100)}" style="width: 140px">
+                    <span id="lyricsOpacityValue" style="min-width:36px;text-align:right;font-size:12px">${this.store.get('lyricsOpacity', 100)}%</span>
+                </div>
+                <div class="setting-item">
+                    <span data-i18n="lyricsFontSize">${this.translationService.translate('lyricsFontSize')}</span>
+                    <input type="range" id="lyricsFontSize" min="12" max="32" step="1" value="${this.store.get('lyricsFontSize', 18)}" style="width: 140px">
+                    <span id="lyricsFontSizeValue" style="min-width:36px;text-align:right;font-size:12px">${this.store.get('lyricsFontSize', 18)}px</span>
+                </div>
+                <div class="setting-item">
+                    <span data-i18n="lyricsAlwaysOnTop">${this.translationService.translate('lyricsAlwaysOnTop')}</span>
+                    <label class="toggle">
+                        <input type="checkbox" id="lyricsAlwaysOnTop" ${this.store.get('lyricsAlwaysOnTop', true) ? 'checked' : ''}>
+                        <span class="slider"></span>
+                    </label>
+                </div>
+                <div class="setting-item">
+                    <span data-i18n="lyricsHideDelay">${this.translationService.translate('lyricsHideDelay')}</span>
+                    <input type="range" id="lyricsHideDelay" min="0.1" max="2" step="0.1" value="${this.store.get('lyricsHideDelay', 2)}" style="width: 140px">
+                    <span id="lyricsHideDelayValue" style="min-width:36px;text-align:right;font-size:12px">${(this.store.get('lyricsHideDelay', 2) as number).toFixed(1)}s</span>
+                </div>
             </div>
 
             <div class="setting-group">
@@ -1710,6 +1748,55 @@ selector.appendChild(option);
             document.getElementById('openDataFolderBtn')?.addEventListener('click', () => {
                 ipcRenderer.send('open-data-folder');
             });
+            const lyricsEnabledElement = document.getElementById('lyricsEnabled');
+            lyricsEnabledElement?.addEventListener('change', (e) => {
+                const isEnabled = e.target.checked;
+                ipcRenderer.send('setting-changed', { key: 'lyricsEnabled', value: isEnabled });
+                if (isEnabled) {
+                    ipcRenderer.send('show-lyrics');
+                } else {
+                    ipcRenderer.send('hide-lyrics');
+                }
+            });
+            const lyricsOpacityEl = document.getElementById('lyricsOpacity');
+            if (lyricsOpacityEl) {
+                const updateOpacityLabel = () => {
+                    const label = document.getElementById('lyricsOpacityValue');
+                    if (label) label.textContent = lyricsOpacityEl.value + '%';
+                };
+                lyricsOpacityEl.addEventListener('input', updateOpacityLabel);
+                lyricsOpacityEl.addEventListener('change', () => {
+                    updateOpacityLabel();
+                    ipcRenderer.send('setting-changed', { key: 'lyricsOpacity', value: Number(lyricsOpacityEl.value) });
+                });
+            }
+            const lyricsFontSizeEl = document.getElementById('lyricsFontSize');
+            if (lyricsFontSizeEl) {
+                const updateFontLabel = () => {
+                    const label = document.getElementById('lyricsFontSizeValue');
+                    if (label) label.textContent = lyricsFontSizeEl.value + 'px';
+                };
+                lyricsFontSizeEl.addEventListener('input', updateFontLabel);
+                lyricsFontSizeEl.addEventListener('change', () => {
+                    updateFontLabel();
+                    ipcRenderer.send('setting-changed', { key: 'lyricsFontSize', value: Number(lyricsFontSizeEl.value) });
+                });
+            }
+            document.getElementById('lyricsAlwaysOnTop')?.addEventListener('change', (e) => {
+                ipcRenderer.send('setting-changed', { key: 'lyricsAlwaysOnTop', value: e.target.checked });
+            });
+            const lyricsHideDelayEl = document.getElementById('lyricsHideDelay');
+            if (lyricsHideDelayEl) {
+                const updateDelayLabel = () => {
+                    const label = document.getElementById('lyricsHideDelayValue');
+                    if (label) label.textContent = Number(lyricsHideDelayEl.value).toFixed(1) + 's';
+                };
+                lyricsHideDelayEl.addEventListener('input', updateDelayLabel);
+                lyricsHideDelayEl.addEventListener('change', () => {
+                    updateDelayLabel();
+                    ipcRenderer.send('setting-changed', { key: 'lyricsHideDelay', value: Number(lyricsHideDelayEl.value) });
+                });
+            }
             document.getElementById('lanApiEnabled')?.addEventListener('change', (e) => {
                 ipcRenderer.send('setting-changed', { key: 'lanApiEnabled', value: e.target.checked });
             });
@@ -1722,6 +1809,10 @@ selector.appendChild(option);
 
             document.getElementById('cacheAudioEnabled')?.addEventListener('change', (e) => {
                 ipcRenderer.send('setting-changed', { key: 'cacheAudioEnabled', value: e.target.checked });
+            });
+
+            document.getElementById('prefetchNextEnabled')?.addEventListener('change', (e) => {
+                ipcRenderer.send('setting-changed', { key: 'prefetchNextEnabled', value: e.target.checked });
             });
 
             document.getElementById('cacheArtEnabled')?.addEventListener('change', (e) => {

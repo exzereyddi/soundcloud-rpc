@@ -28,8 +28,10 @@ import { ShortcutService } from './services/shortcutService';
 import { PluginService } from './services/pluginService';
 import { audioMonitorScript } from './services/audioMonitorService';
 import { showHomepageConfirmDialog, updateDialogBounds } from './settings/confirmPopup';
-import { CacheService } from './services/cacheService';
+import { CacheService, trackPermalinkPath } from './services/cacheService';
+import { PrefetchService } from './services/prefetchService';
 import { LanServerService } from './services/lanServerService';
+import { LyricsWindowManager } from './lyrics/lyricsWindowManager';
 import * as enTranslations from './i18n/en.json';
 import type { TrackInfo } from './types';
 import { validateTrackUpdatePayload } from './validation';
@@ -74,7 +76,6 @@ const isPortable =
             return false;
         }
     })();
-export const isPortableBuild = isPortable;
 if (isPortable) {
     let portableDataDir: string;
     if (process.env.PORTABLE_EXECUTABLE_DIR) {
@@ -99,12 +100,9 @@ if (isPortable) {
     app.setPath('cache', path.join(portableDataDir, 'Cache'));
 }
 
-// unused placeholder removed
-
 export const RESOURCES_PATH = app.isPackaged
     ? path.join(process.resourcesPath, 'assets')
     : path.join(__dirname, '../assets');
-console.log(`Resources path: ${RESOURCES_PATH}`);
 
 // Store configuration
 const store = new Store({
@@ -153,12 +151,14 @@ let presenceService: PresenceService;
 let lastFmService: LastFmService;
 let webhookService: WebhookService;
 let cacheService: CacheService;
+let prefetchService: PrefetchService;
 let lanServer: LanServerService;
 let translationService: TranslationService;
 let thumbarService: ThumbarService;
 let themeService: ThemeService;
 let shortcutService: ShortcutService;
 let pluginService: PluginService;
+let lyricsWindowManager: LyricsWindowManager;
 let tray: Tray | null = null;
 let isQuitting = false;
 let memoryPressureHandlerRegistered = false;
@@ -634,22 +634,9 @@ function setupWindowControls() {
         }
     });
 
-    ipcMain.on('toggle-theme', () => {
-        isDarkTheme = !isDarkTheme;
-        if (headerView && headerView.webContents) {
-            headerView.webContents.send('theme-changed', isDarkTheme);
-        }
-        applyThemeToContent(isDarkTheme);
-    });
-
     // Handle is-maximized requests
     ipcMain.handle('is-maximized', () => {
         return mainWindow ? mainWindow.isMaximized() : false;
-    });
-
-    // Handle minimize to tray setting
-    ipcMain.handle('get-minimize-to-tray', () => {
-        return store.get('minimizeToTray', true);
     });
 
     // handle nav controls enabled setting
@@ -761,6 +748,15 @@ async function init() {
     themeService = new ThemeService(store);
     pluginService = new PluginService(store);
     pluginService.setContentView(contentView);
+
+    lyricsWindowManager = new LyricsWindowManager(
+        app.getPath('userData'),
+        store,
+        () => translationService.translate('lyricsNotFound'),
+        () => translationService.translate('lyricsUnsynced'),
+        () => translationService.translate('lyricsMaybe'),
+    );
+
     // notifications from plugins show the cached track artwork when we have it
     pluginService.setNotifyImageResolver(async (rawUrl: string) => {
         try {
@@ -801,6 +797,35 @@ async function init() {
     // Persistent caches (audio + artwork + played set)
     cacheService = new CacheService(store);
     cacheService.registerProtocol();
+
+    // Background prefetch of the next track of the current list into that same cache
+    prefetchService = new PrefetchService({
+        store,
+        cache: cacheService,
+        fetchJson: async (url: string) => {
+            try {
+                return await scApiFetchJson(url);
+            } catch (error) {
+                if ((error as Error).message !== 'no-session') throw error;
+                // logged out: public api-v2 calls still work with just the client_id
+                const res = await fetch(url, {
+                    headers: {
+                        Accept: 'application/json',
+                        'User-Agent': globalUserAgent,
+                        Referer: 'https://soundcloud.com/',
+                        Origin: 'https://soundcloud.com',
+                    },
+                });
+                if (!res.ok) throw new Error(`api http ${res.status}`);
+                return res.json();
+            }
+        },
+        evalPage: (script: string) => {
+            if (!contentView) return Promise.reject(new Error('no content view'));
+            return contentView.webContents.executeJavaScript(script);
+        },
+        isValidTrackPath: (trackPath: string) => !!trackPermalinkPath(`https://soundcloud.com${trackPath}`),
+    });
 
     // LAN API: what's playing + cache stats for anyone on the network
     lanServer = new LanServerService(
@@ -944,7 +969,14 @@ async function init() {
             'statusDisplayType',
             'richPresencePreviewEnabled',
         ],
-        cache: ['cacheAudioEnabled', 'cacheArtEnabled', 'playedMarkEnabled', 'cacheMaxMB', 'cacheApiTtl'],
+        cache: [
+            'cacheAudioEnabled',
+            'cacheArtEnabled',
+            'prefetchNextEnabled',
+            'playedMarkEnabled',
+            'cacheMaxMB',
+            'cacheApiTtl',
+        ],
         scroll: ['scrollResumeEnabled', 'scrollResumeExclude'],
     };
     ipcMain.on('reset-settings-section', (event, section: string) => {
@@ -991,25 +1023,45 @@ async function init() {
         }
     });
 
+    ipcMain.on('show-lyrics', async (event) => {
+        try {
+            const settingsView = settingsManager.getView();
+            if (!settingsView || event.sender !== settingsView.webContents) return;
+            await lyricsWindowManager.show();
+
+            if (lastTrackInfo && lastTrackInfo.title && lastTrackInfo.author && lastTrackInfo.duration) {
+                const durationMs = parseDurationToMs(lastTrackInfo.duration);
+                if (durationMs > 0) {
+                    lyricsWindowManager.loadLyrics(lastTrackInfo.title, lastTrackInfo.author, durationMs);
+                }
+                if (lastTrackInfo.elapsed) {
+                    lyricsWindowManager.updateTime(parseDurationToMs(lastTrackInfo.elapsed));
+                }
+                if (lastTrackInfo.isPlaying) {
+                    lyricsWindowManager.startTimeUpdates();
+                }
+            }
+        } catch (error) {
+            console.error('[Main] show-lyrics failed:', error);
+        }
+    });
+
+    ipcMain.on('hide-lyrics', (event) => {
+        try {
+            const settingsView = settingsManager.getView();
+            if (!settingsView || event.sender !== settingsView.webContents) return;
+            lyricsWindowManager.hide();
+        } catch (error) {
+            console.error('[Main] hide-lyrics failed:', error);
+        }
+    });
+
     setupMemoryPressureHandler();
 
     // Add settings toggle handler
     ipcMain.on('toggle-settings', () => {
         settingsManager.toggle();
         applyThemeToContent(isDarkTheme);
-    });
-
-    ipcMain.handle('confirm-open-homepage', async (_event, url: string) => {
-        if (!url || typeof url !== 'string') return false;
-        const normalizedUrl = url.trim();
-        if (!/^https?:\/\//i.test(normalizedUrl)) return false;
-
-        const confirmed = await showHomepageConfirmDialog(mainWindow, normalizedUrl);
-        if (confirmed) {
-            await shell.openExternal(normalizedUrl);
-        }
-
-        return confirmed;
     });
 
     ipcMain.on('show-plugin-homepage-dialog', async (_event, url: string) => {
@@ -1055,11 +1107,6 @@ async function init() {
     setupThemeHandlers();
     setupTranslationHandlers();
     setupAudioHandler();
-
-    // Provide current track info to settings preview on demand
-    ipcMain.handle('get-current-track', () => {
-        return lastTrackInfo;
-    });
 
     // Configure session
     const session = contentView.webContents.session;
@@ -1362,8 +1409,6 @@ async function playHls(url, task){
         const key = proxyService.transformKey(data.key);
         store.set(key, data.value);
 
-        console.log(key);
-
         if (key === 'displayWhenIdling') {
             displayWhenIdling = data.value;
             presenceService.updateDisplaySettings(displayWhenIdling, displaySCSmallIcon);
@@ -1396,6 +1441,8 @@ async function playHls(url, task){
             }
         } else if (key === 'uiScale') {
             if (contentView) contentView.webContents.setZoomFactor(data.value);
+        } else if (key === 'lyricsOpacity' || key === 'lyricsFontSize' || key === 'lyricsAlwaysOnTop') {
+            lyricsWindowManager?.applySettings();
         } else if (key === 'lanApiEnabled' || key === 'lanApiPort') {
             if (data.value === undefined) return;
             if (key === 'lanApiPort') {
@@ -2408,6 +2455,12 @@ app.on('before-quit', () => {
     if (cacheService) {
         cacheService.flush();
     }
+    if (prefetchService) {
+        prefetchService.stop();
+    }
+    if (lyricsWindowManager) {
+        lyricsWindowManager.destroy();
+    }
     if (tray) {
         tray.destroy();
         tray = null;
@@ -2455,6 +2508,19 @@ function setupTranslationHandlers() {
     });
 }
 
+function parseDurationToMs(time: string): number {
+    if (!time) return 0;
+    const isNegative = time.trim().startsWith('-');
+    const raw = isNegative ? time.trim().slice(1) : time.trim();
+    const parts = raw.split(':').map((p) => Number(p));
+    let seconds = 0;
+    for (const part of parts) {
+        seconds = seconds * 60 + (isNaN(part) ? 0 : part);
+    }
+    const ms = seconds * 1000;
+    return isNegative ? -ms : ms;
+}
+
 // setup audio event handler for track updates
 function setupAudioHandler() {
     ipcMain.on('soundcloud:track-update', async (event, payload: unknown) => {
@@ -2477,6 +2543,8 @@ function setupAudioHandler() {
 
         lastTrackInfo = result;
 
+        prefetchService?.onTrackUpdate(result);
+
         cacheService?.noteTrackInfo(result);
 
         // remember the permalink for "already heard" marks and tag open lists live
@@ -2498,6 +2566,30 @@ function setupAudioHandler() {
 
         if (pluginService) {
             pluginService.notifyTrackChange(result as unknown as Record<string, unknown>);
+        }
+
+        // Auto-show lyrics on track change when the feature is enabled —
+        // the checkbox is a master switch, no toggling per track.
+        if (result.title && result.author && result.duration) {
+            const durationMs = parseDurationToMs(result.duration);
+            if (durationMs > 0) {
+                lyricsWindowManager.autoShow(result.title, result.author, durationMs);
+            }
+        }
+
+        // Update lyrics time sync
+        if (lyricsWindowManager.isVisible()) {
+            if (result.elapsed) {
+                const elapsedMs = parseDurationToMs(result.elapsed);
+                lyricsWindowManager.updateTime(elapsedMs);
+            }
+
+            // Start/stop time updates based on playing state
+            if (result.isPlaying) {
+                lyricsWindowManager.startTimeUpdates();
+            } else {
+                lyricsWindowManager.stopTimeUpdates();
+            }
         }
 
         // update services on track update

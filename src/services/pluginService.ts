@@ -3,7 +3,6 @@ import * as crypto from 'crypto';
 import { readFileSync, writeFileSync, existsSync, readdirSync, statSync, watch, mkdirSync } from 'fs';
 import path, { join, basename, extname } from 'path';
 import type ElectronStore from 'electron-store';
-import { EventEmitter } from 'events';
 import { parseMetadata, type FileMetadata } from '../utils/metadataParser';
 import { Script, createContext, type Context } from 'vm';
 
@@ -32,7 +31,6 @@ export class PluginService {
     private plugins: Map<string, PluginInfo> = new Map();
     private runtimes: Map<string, PluginRuntime> = new Map();
     private pluginsPath: string;
-    private emitter = new EventEmitter();
     private stopWatching?: () => void;
     private contentView: BrowserView | null = null;
     private lastTrack: Record<string, unknown> | null = null;
@@ -376,7 +374,6 @@ export class PluginService {
         }
 
         this.persistEnabledState();
-        this.emitter.emit('plugins-changed');
     }
 
     public notifyTrackChange(track: Record<string, unknown>): void {
@@ -403,11 +400,6 @@ export class PluginService {
     public getPluginsPath(): string {
         // route dev mode to workspace folder &&& production mode to user profile
         return app.isPackaged ? path.join(app.getPath('userData'), 'plugins') : path.join(process.cwd(), 'plugins');
-    }
-
-    public onPluginsChanged(listener: () => void): () => void {
-        this.emitter.on('plugins-changed', listener);
-        return () => this.emitter.off('plugins-changed', listener);
     }
 
     private setupIpcHandlers(): void {

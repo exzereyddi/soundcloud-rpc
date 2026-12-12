@@ -11,6 +11,8 @@ const SEND_CHANNELS = new Set([
     'export-session',
     'import-session',
     'open-data-folder',
+    'show-lyrics',
+    'hide-lyrics',
     'reset-settings-section',
     'reset-all-settings',
 ]);

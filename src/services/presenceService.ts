@@ -128,11 +128,11 @@ export class PresenceService {
                         ? `${Math.round(trackInfo.volume * 100)}%`
                         : '',
             };
-            
+
             details =
                 this.renderTemplate(String(this.store.get('rpcDetailsTemplate', '')), info) || normalizedTrack.track;
             state = this.renderTemplate(String(this.store.get('rpcStateTemplate', '')), info) || normalizedTrack.artist;
-            
+
             // the parser couldn't split the page title and it already holds the artist:
             // showing the artist as a second line would duplicate it — drop it
             const norm = (s: string) => s.toLowerCase().replace(/\s+/g, ' ').trim();
@@ -303,7 +303,7 @@ export class PresenceService {
                 this.lastSentAt = 0;
                 const idle = this.sanitizeSingleLine(String(this.store.get('rpcIdleText', '')), 60);
                 const pausedLabel = idle || this.translationService.translate('paused');
-                
+
                 this.info.rpc.user?.setActivity({
                     details: this.translationService.translate('listeningToSoundcloud'),
                     state: pausedLabel,
@@ -337,10 +337,6 @@ export class PresenceService {
 
     public setStatusDisplayType(_statusDisplayType: number): void {
         // kept for settings compatibility; the value is no longer sent to Discord
-    }
-
-    public async reconnect(): Promise<void> {
-        await this.info.rpc.login().catch(console.error);
     }
 
     public isConnected(): boolean {

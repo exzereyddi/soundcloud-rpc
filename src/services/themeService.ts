@@ -187,10 +187,6 @@ export class ThemeService {
             return this.applyCustomTheme(themeName);
         });
 
-        ipcMain.handle('remove-custom-theme', () => {
-            return this.removeCustomTheme();
-        });
-
         ipcMain.handle('get-themes-folder-path', () => {
             return this.themesPath;
         });
@@ -270,10 +266,6 @@ export class ThemeService {
 
     public getThemesPath(): string {
         return this.themesPath;
-    }
-
-    public getAvailableThemes(): CustomTheme[] {
-        return Array.from(this.customThemes.values());
     }
 
     public refreshThemes(): void {
