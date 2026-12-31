@@ -2,10 +2,12 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
-import { protocol } from 'electron';
+import { app, protocol } from 'electron';
 import {
     CacheService,
     apiCacheKey,
+    isFirstApiPage,
+    isPublicArtworkUrl,
     artExt,
     artHash,
     artRelPath,
@@ -17,13 +19,25 @@ import {
 
 // cacheService registers its sc-cache scheme at import time — mock electron
 // before the module is loaded so it never touches a real electron runtime.
+vi.mock('fs', async (importOriginal) => {
+    const actual = await importOriginal<typeof import('fs')>();
+    return {
+        ...actual,
+        readdirSync: vi.fn(actual.readdirSync),
+        rmSync: vi.fn(actual.rmSync),
+        existsSync: vi.fn(actual.existsSync),
+        statSync: vi.fn(actual.statSync),
+        createReadStream: vi.fn(actual.createReadStream),
+    };
+});
+
 vi.mock('electron', () => ({
     protocol: {
         registerSchemesAsPrivileged: vi.fn(),
         handle: vi.fn(),
     },
     app: {
-        getPath: () => os.tmpdir(),
+        getPath: vi.fn(() => os.tmpdir()),
     },
     net: {
         fetch: vi.fn(),
@@ -415,6 +429,7 @@ describe('cacheService prefetch support', () => {
     it('remembers the protocol of the media stream the player requested', () => {
         const handlers: Array<(details: any, callback: any) => void> = [];
         const fakeSession: any = {
+            protocol: { isProtocolIntercepted: () => false, handle: vi.fn() },
             webRequest: {
                 onBeforeRequest: (_urls: unknown, handler: (details: any, callback: any) => void) => {
                     handlers.push(handler);
@@ -434,5 +449,794 @@ describe('cacheService prefetch support', () => {
             cb,
         );
         expect(svc.getLastMediaKind()).toBe('progressive');
+    });
+});
+
+describe('API response capture', () => {
+    let root: string;
+    let svc: CacheService;
+    let intercept: (details: any, callback: any) => void;
+    const url = 'https://api-v2.soundcloud.com/users/42/likes?offset=0&limit=50';
+    beforeEach(() => {
+        root = fs.mkdtempSync(path.join(os.tmpdir(), 'sc-api-capture-'));
+        vi.mocked(app.getPath).mockReturnValue(root);
+        svc = new CacheService({ get: (_key: string, fallback: unknown) => fallback });
+        svc.hook({
+            webRequest: {
+                onBeforeRequest: (_filter: unknown, fn: typeof intercept) => {
+                    intercept = fn;
+                },
+            },
+        } as any);
+    });
+    afterEach(async () => {
+        await svc.flushApiWrites();
+        vi.restoreAllMocks();
+        svc.flush();
+        vi.mocked(app.getPath).mockReturnValue(os.tmpdir());
+        fs.rmSync(root, { recursive: true, force: true });
+    });
+    it.each([
+        ['', true],
+        ['?offset=0', true],
+        ['?offset=50', false],
+        ['?offset=opaque-cursor', false],
+        ['?cursor=abc', false],
+        ['?offset=0&cursor=abc', false],
+        ['?cursor=', true],
+        ['?page=2', false],
+        ['?page=1', true],
+        ['?before=123', false],
+    ])('detects first-page freshness for %s', (query, expected) => {
+        expect(isFirstApiPage(new URL('https://api-v2.soundcloud.com/stream' + query))).toBe(expected);
+    });
+    function decision(requestUrl = url) {
+        const cb = vi.fn();
+        intercept({ url: requestUrl, method: 'GET' }, cb);
+        return cb.mock.calls[0][0];
+    }
+    it('disables page reads and writes independently while preserving the previous cache for re-enable', async () => {
+        let enabled = true;
+        svc = new CacheService({
+            get: (key: string, fallback: unknown) => (key === 'cachePagesEnabled' ? enabled : fallback),
+        });
+        svc.hook({
+            webRequest: {
+                onBeforeRequest: (_filter: unknown, fn: typeof intercept) => {
+                    intercept = fn;
+                },
+            },
+        } as any);
+        expect(svc.captureApiResponse(url, '{"collection":[],"next_href":null}')).toBe(true);
+        await svc.flushApiWrites();
+        expect(decision()).toHaveProperty('redirectURL');
+        const snapshot = vi.fn(() => null);
+        svc.setSnapshotPageProvider(snapshot);
+        enabled = false;
+        svc.refreshSettings();
+        expect(decision()).toEqual({});
+        expect(snapshot).not.toHaveBeenCalled();
+        expect(svc.captureApiResponse(url, '{"collection":[{"id":9}]}')).toBe(false);
+        enabled = true;
+        svc.refreshSettings();
+        expect(decision()).toHaveProperty('redirectURL');
+    });
+    it('caches exact numeric public profile metadata while leaving /me and private routes untouched', () => {
+        const publicUrl = 'https://api-v2.soundcloud.com/users/42';
+        expect(svc.captureApiResponse(publicUrl, '{"id":42,"username":"fixture"}')).toBe(true);
+        expect(decision(publicUrl)).toHaveProperty('redirectURL');
+        for (const route of ['/me', '/users/42/private', '/payments', '/oauth/token']) {
+            const privateUrl = 'https://api-v2.soundcloud.com' + route;
+            expect(svc.captureApiResponse(privateUrl, '{}')).toBe(false);
+            expect(decision(privateUrl)).toEqual({});
+        }
+    });
+    it('never fetches a miss and uses the captured original response on subsequent hits', async () => {
+        const { net } = await import('electron');
+        vi.mocked(net.fetch).mockClear();
+        expect(decision()).toEqual({});
+        expect(net.fetch).not.toHaveBeenCalled();
+        const text = '{"collection":[],"next_href":"cursor"}';
+        expect(svc.captureApiResponse(url, text)).toBe(true);
+        expect(decision()).toEqual({ redirectURL: expect.stringMatching(/^sc-cache:\/\/api\//) });
+        expect(net.fetch).not.toHaveBeenCalled();
+    });
+    it('expires the first page after three minutes without making a background request', () => {
+        expect(svc.captureApiResponse(url, '{"collection":[]}')).toBe(true);
+        vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 4 * 60_000);
+        expect(decision()).toEqual({});
+        expect(svc.captureApiResponse(url, '{"collection":[42]}')).toBe(true);
+        expect(decision()).toHaveProperty('redirectURL');
+    });
+    it('retains a cursor page longer than the first page', () => {
+        const cursorUrl = url.replace('offset=0', 'cursor=abc');
+        expect(svc.captureApiResponse(cursorUrl, '{"collection":[]}')).toBe(true);
+        vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 4 * 60_000);
+        expect(decision(cursorUrl)).toHaveProperty('redirectURL');
+    });
+    it('serves 1000 API/art cache callbacks with zero config reads or writes after warmup', () => {
+        svc.flush();
+        const store = {
+            get: vi.fn((key: string, fallback: unknown) => (key === 'lastClientId' ? 'fixture-client' : fallback)),
+            set: vi.fn(),
+        };
+        svc = new CacheService(store);
+        svc.hook({
+            webRequest: {
+                onBeforeRequest: (_filter: unknown, fn: typeof intercept) => {
+                    intercept = fn;
+                },
+            },
+        } as any);
+        expect(svc.captureApiResponse(url, '{"collection":[]}')).toBe(true);
+        const artwork = 'https://i1.sndcdn.com/artworks-fixture-large.jpg';
+        const artFile = path.join(root, 'cache', 'art', artRelPath(artwork));
+        fs.mkdirSync(path.dirname(artFile), { recursive: true });
+        fs.writeFileSync(artFile, 'local fixture');
+        store.get.mockClear();
+        store.set.mockClear();
+        for (let i = 0; i < 500; i++) {
+            expect(decision(url + '&client_id=fixture-client')).toHaveProperty('redirectURL');
+            expect(decision(artwork)).toHaveProperty('redirectURL');
+            expect(svc.getClientId()).toBe('fixture-client');
+        }
+        expect(store.get).not.toHaveBeenCalled();
+        expect(store.set).not.toHaveBeenCalled();
+    });
+    it('persists a changed client ID once without reading config on subsequent requests', () => {
+        svc.flush();
+        const store = { get: vi.fn((_key: string, fallback: unknown) => fallback), set: vi.fn() };
+        svc = new CacheService(store);
+        svc.hook({
+            webRequest: {
+                onBeforeRequest: (_filter: unknown, fn: typeof intercept) => {
+                    intercept = fn;
+                },
+            },
+        } as any);
+        store.get.mockClear();
+        store.set.mockClear();
+        for (let i = 0; i < 100; i++) decision(url + '&client_id=new-client');
+        expect(store.set).toHaveBeenCalledExactlyOnceWith('lastClientId', 'new-client');
+        expect(store.get).not.toHaveBeenCalled();
+        expect(svc.getClientId()).toBe('new-client');
+    });
+    it('refreshes only cache preferences when a setting changes', () => {
+        svc.flush();
+        const preferences: Record<string, unknown> = {};
+        const store = { get: vi.fn((key: string, fallback: unknown) => preferences[key] ?? fallback), set: vi.fn() };
+        svc = new CacheService(store);
+        svc.hook({
+            webRequest: {
+                onBeforeRequest: (_filter: unknown, fn: typeof intercept) => {
+                    intercept = fn;
+                },
+            },
+        } as any);
+        const cursorUrl = url.replace('offset=0', 'cursor=abc');
+        svc.captureApiResponse(cursorUrl, '{"collection":[]}');
+        vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 8 * 60_000);
+        expect(decision(cursorUrl)).toHaveProperty('redirectURL');
+        preferences.cacheApiTtl = 5;
+        preferences.cacheArtEnabled = false;
+        preferences.cacheAudioEnabled = false;
+        store.get.mockClear();
+        svc.refreshSettings();
+        expect(store.get.mock.calls.map(([key]) => key).sort()).toEqual([
+            'cacheApiTtl',
+            'cacheArtEnabled',
+            'cacheAudioEnabled',
+            'cacheMaxMB',
+            'cachePagesEnabled',
+        ]);
+        store.get.mockClear();
+        expect(decision(cursorUrl)).toEqual({});
+        expect(decision('https://i1.sndcdn.com/artworks-not-cached.jpg')).toEqual({});
+        expect(decision('https://api-v2.soundcloud.com/media/soundcloud:tracks:99/stream/progressive')).toEqual({});
+        expect(store.get).not.toHaveBeenCalled();
+    });
+    it.each([
+        ['https://example.com/users/42/likes', '{}'],
+        ['https://api-v2.soundcloud.com/tracks/private', '{}'],
+        ['http://api-v2.soundcloud.com/users/42/likes', '{}'],
+        ['https://evil@api-v2.soundcloud.com/users/42/likes', '{}'],
+        [url, 'invalid json'],
+        [url, '"' + 'x'.repeat(8 * 1024 * 1024) + '"'],
+    ])('rejects invalid captures for %s', (requestUrl, text) => {
+        expect(svc.captureApiResponse(requestUrl, text)).toBe(false);
+        expect(decision()).toEqual({});
+    });
+});
+
+describe('on-demand public artwork single-flight', () => {
+    let root: string;
+    let svc: CacheService;
+    let intercept: (details: any, callback: any) => void;
+    let handler: (request: Request) => Promise<Response>;
+    let session: any;
+    const url = 'https://i1.sndcdn.com/artworks-fixture-large.jpg';
+    const bytes = Buffer.concat([Buffer.from([0xff, 0xd8, 0xff]), Buffer.alloc(160, 1)]);
+    beforeEach(() => {
+        root = fs.mkdtempSync(path.join(os.tmpdir(), 'sc-art-flight-'));
+        vi.mocked(app.getPath).mockReturnValue(root);
+        svc = new CacheService({ get: (_key: string, fallback: unknown) => fallback });
+        session = {
+            protocol: {
+                handle: (_scheme: string, fn: typeof handler) => {
+                    handler = fn;
+                },
+            },
+            fetch: vi.fn(),
+            webRequest: {
+                onBeforeRequest: (_filter: unknown, fn: typeof intercept) => {
+                    intercept = fn;
+                },
+            },
+        };
+        svc.registerProtocol(session);
+        svc.hook(session);
+    });
+    afterEach(async () => {
+        await svc.flushApiWrites();
+        vi.restoreAllMocks();
+        svc.flush();
+        vi.mocked(app.getPath).mockReturnValue(os.tmpdir());
+        fs.rmSync(root, { recursive: true, force: true });
+    });
+    function decision(requestUrl = url, webContentsId = 1): any {
+        const callback = vi.fn();
+        intercept({ url: requestUrl, method: 'GET', webContentsId }, callback);
+        return callback.mock.calls[0][0];
+    }
+    it('redirects concurrent browser misses and downloads exactly once for all image consumers', async () => {
+        let finish!: (response: Response) => void;
+        session.fetch.mockReturnValue(
+            new Promise<Response>((resolve) => {
+                finish = resolve;
+            }),
+        );
+        const redirect = decision().redirectURL;
+        expect(redirect).toBe('sc-cache://art/' + artRelPath(url));
+        expect(decision().redirectURL).toBe(redirect);
+        expect(session.fetch).not.toHaveBeenCalled();
+        const first = handler(new Request(redirect));
+        const second = handler(new Request(redirect));
+        expect(session.fetch).toHaveBeenCalledTimes(1);
+        expect(decision(url, -1)).toEqual({}); // Narrow main-process downloader bypass.
+        expect(decision().redirectURL).toBe(redirect); // Browser requests still join.
+        finish(new Response(bytes));
+        const [one, two] = await Promise.all([first, second]);
+        expect(one.status).toBe(200);
+        expect(Buffer.from(await one.arrayBuffer())).toEqual(bytes);
+        expect(Buffer.from(await two.arrayBuffer())).toEqual(bytes);
+        expect(session.fetch).toHaveBeenCalledExactlyOnceWith(url, {
+            bypassCustomProtocolHandlers: true,
+            credentials: 'omit',
+            signal: expect.any(AbortSignal),
+        });
+        expect(svc.getArtPath(url)).toBe(path.join(root, 'cache', 'art', artRelPath(url)));
+        expect(Buffer.from(await (await handler(new Request(redirect))).arrayBuffer())).toEqual(bytes);
+        expect(session.fetch).toHaveBeenCalledTimes(1);
+        expect(svc.getStats().artFetched).toBe(1);
+    });
+    it('does not fetch an arbitrary custom-protocol path or non-CDN URL', async () => {
+        expect((await handler(new Request('sc-cache://art/unknown.jpg'))).status).toBe(404);
+        expect(decision('https://example.com/artworks.jpg')).toEqual({});
+        expect(session.fetch).not.toHaveBeenCalled();
+    });
+    it.each([
+        ['https://i1.sndcdn.com/artworks-123-large.jpg', true],
+        ['https://i2.sndcdn.com/avatars-123.jpg', true],
+        ['https://evil.com/sndcdn.com/artworks-123.jpg', false],
+        ['https://sndcdn.com.evil.com/artworks-123.jpg', false],
+        ['http://i1.sndcdn.com/artworks-123.jpg', false],
+        ['https://user@i1.sndcdn.com/artworks-123.jpg', false],
+        ['https://i1.sndcdn.com/streaming.mp3', false],
+    ])('accepts only public CDN artwork %s', (raw, expected) => {
+        expect(isPublicArtworkUrl(raw)).toBe(expected);
+    });
+    it('shares failures, removes pending state, and permits a later normal retry', async () => {
+        session.fetch.mockRejectedValueOnce(new Error('offline'));
+        const redirect = decision().redirectURL;
+        const [first, second] = await Promise.all([handler(new Request(redirect)), handler(new Request(redirect))]);
+        expect(first.status).toBe(502);
+        expect(second.status).toBe(502);
+        expect(session.fetch).toHaveBeenCalledTimes(1);
+        expect(svc.getArtPath(url)).toBeNull();
+        session.fetch.mockResolvedValueOnce(new Response(bytes));
+        decision();
+        expect((await handler(new Request(redirect))).status).toBe(200);
+        expect(session.fetch).toHaveBeenCalledTimes(2);
+    });
+    it('rejects non-image responses without leaving a corrupt cache entry', async () => {
+        session.fetch.mockResolvedValueOnce(new Response('x'.repeat(160)));
+        const redirect = decision().redirectURL;
+        expect((await handler(new Request(redirect))).status).toBe(502);
+        expect(svc.getArtPath(url)).toBeNull();
+    });
+});
+
+describe('bounded ordinary API response memory cache', () => {
+    let root: string;
+    let svc: CacheService;
+    let handler: (request: Request) => Promise<Response>;
+    let intercept: (details: any, callback: any) => void;
+    const url = (id: number) => `https://api-v2.soundcloud.com/users/${id}/likes?offset=0`;
+    function redirect(id: number): string | undefined {
+        const cb = vi.fn();
+        intercept({ url: url(id), method: 'GET' }, cb);
+        return cb.mock.calls[0][0].redirectURL;
+    }
+    async function read(id: number): Promise<string> {
+        return (await handler(new Request(redirect(id)!))).text();
+    }
+    beforeEach(() => {
+        root = fs.mkdtempSync(path.join(os.tmpdir(), 'sc-api-memory-'));
+        vi.mocked(app.getPath).mockReturnValue(root);
+        svc = new CacheService({ get: (_key: string, fallback: unknown) => fallback });
+        const session: any = {
+            protocol: {
+                handle: (_scheme: string, fn: typeof handler) => {
+                    handler = fn;
+                },
+            },
+            webRequest: {
+                onBeforeRequest: (_filter: unknown, fn: typeof intercept) => {
+                    intercept = fn;
+                },
+            },
+        };
+        svc.registerProtocol(session);
+        svc.hook(session);
+    });
+    afterEach(async () => {
+        vi.restoreAllMocks();
+        await svc.flushApiWrites();
+        svc.flush();
+        vi.mocked(app.getPath).mockReturnValue(os.tmpdir());
+        fs.rmSync(root, { recursive: true, force: true });
+    });
+    it('feeds complete snapshots through the native API protocol without creating HTML or changing layout', async () => {
+        svc.setSnapshotPageProvider((request) =>
+            request === url(42) ? '{"collection":[{"id":42}],"next_href":null}' : null,
+        );
+        expect(await read(42)).toBe('{"collection":[{"id":42}],"next_href":null}');
+        expect(redirect(43)).toBeUndefined();
+        svc.setSnapshotPageProvider(null);
+        expect(redirect(42)).toBeUndefined();
+    });
+    it('does not expose the signed-in API cache while guest mode serves separate public snapshots', async () => {
+        svc.captureApiResponse(url(42), '{"accountOnly":true}');
+        await svc.flushApiWrites();
+        expect(await read(42)).toBe('{"accountOnly":true}');
+        svc.setBypassStoredApi(true);
+        expect(redirect(42)).toBeUndefined();
+        svc.setSnapshotPageProvider(() => '{"publicOnly":true}');
+        expect(await read(42)).toBe('{"publicOnly":true}');
+        svc.setSnapshotPageProvider(null);
+        svc.setBypassStoredApi(false);
+        expect(await read(42)).toBe('{"accountOnly":true}');
+    });
+    it('captures without synchronous writes and serves RAM before atomic persistence finishes', async () => {
+        const sync = vi.spyOn(fs, 'writeFileSync');
+        expect(svc.captureApiResponse(url(42), '{"v":1}')).toBe(true);
+        expect(sync).not.toHaveBeenCalled();
+        expect(await read(42)).toBe('{"v":1}');
+        await svc.flushApiWrites();
+        const index = JSON.parse(fs.readFileSync(path.join(root, 'cache', 'api-index.json'), 'utf8'));
+        expect(Object.values(index)).toHaveLength(1);
+        expect(fs.readFileSync(path.join(root, 'cache', 'api', Object.values(index)[0] as string), 'utf8')).toBe(
+            '{"v":1}',
+        );
+    });
+    it('discards an in-flight older replacement before publishing the latest value', async () => {
+        const nativeWrite = fs.promises.writeFile;
+        let release!: () => void;
+        const gate = new Promise<void>((resolve) => {
+            release = resolve;
+        });
+        vi.spyOn(fs.promises, 'writeFile').mockImplementation(async (file, data, options) => {
+            if (String(file).endsWith('.pending-1')) await gate;
+            return nativeWrite(file, data, options);
+        });
+        svc.captureApiResponse(url(42), '{"v":1}');
+        await Promise.resolve();
+        svc.captureApiResponse(url(42), '{"v":2}');
+        release();
+        await svc.flushApiWrites();
+        expect(await read(42)).toBe('{"v":2}');
+        const index = JSON.parse(fs.readFileSync(path.join(root, 'cache', 'api-index.json'), 'utf8'));
+        expect(fs.readFileSync(path.join(root, 'cache', 'api', Object.values(index)[0] as string), 'utf8')).toBe(
+            '{"v":2}',
+        );
+    });
+    it('clear invalidates pending writes without resurrecting an entry or temporary file', async () => {
+        svc.captureApiResponse(url(42), '{"v":1}');
+        svc.clearAll();
+        await svc.flushApiWrites();
+        expect(redirect(42)).toBeUndefined();
+        expect(fs.readdirSync(path.join(root, 'cache', 'api'))).toEqual([]);
+        expect(JSON.parse(fs.readFileSync(path.join(root, 'cache', 'api-index.json'), 'utf8'))).toEqual({});
+    });
+    it('does not publish a failed body write in the disk index and recovers on recapture', async () => {
+        vi.spyOn(fs.promises, 'writeFile').mockRejectedValueOnce(new Error('disk unavailable'));
+        svc.captureApiResponse(url(42), '{"v":1}');
+        await svc.flushApiWrites();
+        const indexPath = path.join(root, 'cache', 'api-index.json');
+        expect(fs.existsSync(indexPath)).toBe(false);
+        expect(await read(42)).toBe('{"v":1}');
+        svc.captureApiResponse(url(42), '{"v":2}');
+        await svc.flushApiWrites();
+        expect(Object.values(JSON.parse(fs.readFileSync(indexPath, 'utf8')))).toHaveLength(1);
+    });
+    it('bounds pending captures and coalesces their committed index into one atomic write', async () => {
+        const writes = vi.spyOn(fs.promises, 'writeFile');
+        for (let id = 1; id <= 32; id++) expect(svc.captureApiResponse(url(id), '{}')).toBe(true);
+        expect(svc.captureApiResponse(url(33), '{}')).toBe(false);
+        await svc.flushApiWrites();
+        expect(writes.mock.calls.filter(([file]) => String(file).endsWith('api-index.json.pending'))).toHaveLength(1);
+    });
+    it('retries a failed index rename on explicit flush without corrupting committed bodies', async () => {
+        const nativeRename = fs.promises.rename;
+        let rejectIndex = true;
+        vi.spyOn(fs.promises, 'rename').mockImplementation(async (from, to) => {
+            if (String(to).endsWith('api-index.json') && rejectIndex) throw new Error('index unavailable');
+            return nativeRename(from, to);
+        });
+        svc.captureApiResponse(url(42), '{"v":1}');
+        await svc.flushApiWrites();
+        expect(fs.existsSync(path.join(root, 'cache', 'api-index.json'))).toBe(false);
+        rejectIndex = false;
+        await svc.flushApiWrites();
+        const index = JSON.parse(fs.readFileSync(path.join(root, 'cache', 'api-index.json'), 'utf8'));
+        expect(Object.values(index)).toHaveLength(1);
+        expect(await read(42)).toBe('{"v":1}');
+    });
+    it('clears safely while an actual pending body write is paused', async () => {
+        const nativeWrite = fs.promises.writeFile;
+        let release!: () => void;
+        const gate = new Promise<void>((resolve) => {
+            release = resolve;
+        });
+        vi.spyOn(fs.promises, 'writeFile').mockImplementation(async (file, data, options) => {
+            if (String(file).endsWith('.pending-1')) await gate;
+            return nativeWrite(file, data, options);
+        });
+        svc.captureApiResponse(url(42), '{}');
+        await Promise.resolve();
+        svc.clearAll();
+        release();
+        await svc.flushApiWrites();
+        expect(redirect(42)).toBeUndefined();
+        expect(fs.readdirSync(path.join(root, 'cache', 'api'))).toEqual([]);
+        expect(JSON.parse(fs.readFileSync(path.join(root, 'cache', 'api-index.json'), 'utf8'))).toEqual({});
+        expect(svc.captureApiResponse(url(43), '{}')).toBe(true);
+    });
+    it('serves 100 warmed hook/protocol requests without filesystem probes, reads or streams', async () => {
+        const text = '{"collection":[42]}';
+        svc.captureApiResponse(url(42), text);
+        await read(42);
+        const probes = [
+            vi.spyOn(fs, 'existsSync'),
+            vi.spyOn(fs, 'statSync'),
+            vi.spyOn(fs, 'createReadStream'),
+            vi.spyOn(fs.promises, 'readFile'),
+        ];
+        for (let i = 0; i < 100; i++) expect(await read(42)).toBe(text);
+        for (const probe of probes) expect(probe).not.toHaveBeenCalled();
+    });
+    it('preserves JSON headers and Range responses on memory hits', async () => {
+        svc.captureApiResponse(url(42), '{"abc":123}');
+        await read(42);
+        const response = await handler(new Request(redirect(42)!, { headers: { Range: 'bytes=2-5' } }));
+        expect(response.status).toBe(206);
+        expect(response.headers.get('Content-Range')).toBe('bytes 2-5/11');
+        expect(response.headers.get('Content-Type')).toBe('application/json; charset=utf-8');
+        expect(response.headers.get('Access-Control-Allow-Origin')).toBe('*');
+        expect(await response.text()).toBe('abc"');
+        expect((await handler(new Request(redirect(42)!, { headers: { Range: 'bytes=100-200' } }))).status).toBe(416);
+    });
+    it('keeps the original three-minute first-page TTL without refreshing it on reads', async () => {
+        svc.captureApiResponse(url(42), '{}');
+        await read(42);
+        const clock = vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 4 * 60_000);
+        expect(redirect(42)).toBeUndefined();
+        clock.mockRestore();
+    });
+    it('invalidates captured replacements and clearAll immediately', async () => {
+        svc.captureApiResponse(url(42), '{"v":1}');
+        const path = redirect(42)!;
+        await read(42);
+        svc.captureApiResponse(url(42), '{"v":2}');
+        expect(await read(42)).toBe('{"v":2}');
+        svc.clearAll();
+        expect((await handler(new Request(path))).status).toBe(404);
+    });
+    it('evicts the least recently used entry after 128 entries', async () => {
+        for (let id = 1; id <= 129; id++) {
+            svc.captureApiResponse(url(id), '{}');
+            await svc.flushApiWrites();
+            await read(id);
+        }
+        const disk = vi.spyOn(fs.promises, 'readFile');
+        await read(129);
+        expect(disk).not.toHaveBeenCalled();
+        await read(1);
+        expect(disk).toHaveBeenCalledTimes(1);
+    });
+    it('stays within twenty MiB even before reaching the entry limit', async () => {
+        const large = JSON.stringify({ text: 'x'.repeat(7 * 1024 * 1024) });
+        for (let id = 1; id <= 3; id++) {
+            svc.captureApiResponse(url(id), large);
+            await svc.flushApiWrites();
+            await read(id);
+        }
+        const disk = vi.spyOn(fs.promises, 'readFile');
+        await read(3);
+        expect(disk).not.toHaveBeenCalled();
+        await read(1);
+        expect(disk).toHaveBeenCalledTimes(1);
+    });
+});
+
+describe('account-scoped API cache', () => {
+    let root: string;
+    const services: CacheService[] = [];
+    const url = 'https://api-v2.soundcloud.com/stream?limit=24';
+    function create(namespace?: string) {
+        const service = new CacheService({ get: (_key: string, fallback: unknown) => fallback }, namespace);
+        services.push(service);
+        let protocolHandler!: (request: Request) => Promise<Response>;
+        let hook!: (details: any, callback: any) => void;
+        const session: any = {
+            protocol: {
+                handle: (_scheme: string, fn: typeof protocolHandler) => {
+                    protocolHandler = fn;
+                },
+            },
+            webRequest: {
+                onBeforeRequest: (_filter: unknown, fn: typeof hook) => {
+                    hook = fn;
+                },
+            },
+        };
+        service.registerProtocol(session);
+        service.hook(session);
+        return {
+            service,
+            response: (target: string) => protocolHandler(new Request(target)),
+            redirect: () => {
+                const callback = vi.fn();
+                hook({ url, method: 'GET' }, callback);
+                return callback.mock.calls[0][0].redirectURL as string | undefined;
+            },
+        };
+    }
+    beforeEach(() => {
+        root = fs.mkdtempSync(path.join(os.tmpdir(), 'sc-account-api-'));
+        vi.mocked(app.getPath).mockReturnValue(root);
+    });
+    afterEach(async () => {
+        for (const service of services.splice(0)) {
+            await service.flushApiWrites();
+            service.flush();
+        }
+        vi.mocked(app.getPath).mockReturnValue(os.tmpdir());
+        fs.rmSync(root, { recursive: true, force: true });
+    });
+    it('isolates identical private API URLs in RAM and persisted indexes across accounts', async () => {
+        const a = create('account-a');
+        const b = create('account-b');
+        a.service.captureApiResponse(url, '{"account":"a"}');
+        expect(b.redirect()).toBeUndefined();
+        b.service.captureApiResponse(url, '{"account":"b"}');
+        expect(await (await a.response(a.redirect()!)).json()).toEqual({ account: 'a' });
+        expect(await (await b.response(b.redirect()!)).json()).toEqual({ account: 'b' });
+        await a.service.flushApiWrites();
+        await b.service.flushApiWrites();
+        const restartedA = create('account-a');
+        const restartedB = create('account-b');
+        expect(await (await restartedA.response(restartedA.redirect()!)).json()).toEqual({ account: 'a' });
+        expect(await (await restartedB.response(restartedB.redirect()!)).json()).toEqual({ account: 'b' });
+    });
+    it('never migrates or serves the shared legacy API cache through an account session', async () => {
+        const legacy = create();
+        legacy.service.captureApiResponse(url, '{"legacy":true}');
+        await legacy.service.flushApiWrites();
+        const account = create('default');
+        expect(account.redirect()).toBeUndefined();
+        expect((await account.response(legacy.redirect()!)).status).toBe(404);
+    });
+    it('invalidates only this API session while preserving other accounts and shared media files', async () => {
+        const a = create('default');
+        const b = create('second');
+        a.service.captureApiResponse(url, '{"old":true}');
+        b.service.captureApiResponse(url, '{"other":true}');
+        await a.service.flushApiWrites();
+        await b.service.flushApiWrites();
+        const previous = a.redirect()!;
+        const media = path.join(root, 'cache', 'api', 'shared-hls.json');
+        fs.writeFileSync(media, '{}');
+        const artwork = 'https://i1.sndcdn.com/artworks-fixture-large.jpg';
+        const artFile = path.join(root, 'cache', 'art', artRelPath(artwork));
+        fs.mkdirSync(path.dirname(artFile), { recursive: true });
+        fs.writeFileSync(artFile, 'shared image');
+        const orphan = path.join(root, 'cache', 'api-accounts', artHash('default'), 'pages', 'p_orphan.json');
+        fs.writeFileSync(orphan, '{}');
+        a.service.invalidateApiSession();
+        await a.service.flushApiWrites();
+        expect(fs.existsSync(orphan)).toBe(false);
+        expect(a.redirect()).toBeUndefined();
+        expect((await a.response(previous)).status).toBe(404);
+        expect(await (await b.response(b.redirect()!)).json()).toEqual({ other: true });
+        expect(fs.existsSync(media)).toBe(true);
+        expect(a.service.getArtPath(artwork)).toBe(artFile);
+        expect(b.service.getArtPath(artwork)).toBe(artFile);
+        expect(create('default').redirect()).toBeUndefined();
+    });
+});
+
+describe('deferred cooperative cache maintenance', () => {
+    let root: string;
+    let service: CacheService;
+    beforeEach(() => {
+        root = fs.mkdtempSync(path.join(os.tmpdir(), 'sc-maintenance-'));
+        vi.mocked(app.getPath).mockReturnValue(root);
+    });
+    afterEach(async () => {
+        vi.restoreAllMocks();
+        service?.flush();
+        await service?.flushMaintenance();
+        vi.mocked(app.getPath).mockReturnValue(os.tmpdir());
+        fs.rmSync(root, { recursive: true, force: true });
+    });
+    function create() {
+        return new CacheService(
+            { get: (key: string, fallback: unknown) => (key === 'cacheMaxMB' ? 50 : fallback) },
+            undefined,
+            { deferMaintenance: true },
+        );
+    }
+    function artwork(name: string, bytes: number) {
+        const url = `https://i1.sndcdn.com/artworks-${name}-large.jpg`;
+        const file = path.join(root, 'cache', 'art', artRelPath(url));
+        fs.mkdirSync(path.dirname(file), { recursive: true });
+        fs.writeFileSync(file, '');
+        fs.truncateSync(file, bytes);
+        const old = new Date(Date.now() - 24 * 60 * 60000);
+        fs.utimesSync(file, old, old);
+        return { url, file };
+    }
+    it('cancels deferred startup before shutdown waits, preventing later jobs', async () => {
+        vi.useFakeTimers();
+        try {
+            service = create();
+            const walks = vi.spyOn(fs.promises, 'readdir');
+            service.stopMaintenance();
+            await vi.advanceTimersByTimeAsync(10000);
+            await service.flushMaintenance();
+            expect(walks).not.toHaveBeenCalled();
+        } finally {
+            vi.useRealTimers();
+        }
+    });
+    it('does not remove an HLS entry touched while asynchronous repair is paused', async () => {
+        const cache = path.join(root, 'cache');
+        const dir = path.join(cache, 'hls', hlsFolderName('soundcloud:tracks:1'));
+        fs.mkdirSync(dir, { recursive: true });
+        fs.mkdirSync(path.join(cache, 'api'), { recursive: true });
+        const playlist = path.join(dir, 'playlist.m3u8');
+        fs.writeFileSync(playlist, 'playback.media-streaming');
+        fs.writeFileSync(path.join(cache, 'api', 'fixture.json'), '{}');
+        fs.writeFileSync(
+            path.join(cache, 'hls-index.json'),
+            JSON.stringify({ 'soundcloud:tracks:1': { file: 'fixture.json', savedAt: 1, lastUsed: 1 } }),
+        );
+        const nativeRead = fs.promises.readFile;
+        let release!: () => void;
+        const gate = new Promise<void>((resolve) => {
+            release = resolve;
+        });
+        let started!: () => void;
+        const entered = new Promise<void>((resolve) => {
+            started = resolve;
+        });
+        vi.spyOn(fs.promises, 'readFile').mockImplementation(async (file: any, options?: any) => {
+            if (String(file) === playlist) {
+                started();
+                await gate;
+            }
+            return nativeRead(file, options) as any;
+        });
+        service = create();
+        await entered;
+        let intercept!: (details: any, callback: any) => void;
+        service.hook({
+            webRequest: {
+                onBeforeRequest: (_filter: unknown, handler: typeof intercept) => {
+                    intercept = handler;
+                },
+            },
+        } as any);
+        intercept(
+            {
+                url: 'https://api-v2.soundcloud.com/media/soundcloud:tracks:1/stream/hls',
+                method: 'GET',
+                webContentsId: 1,
+            },
+            vi.fn(),
+        );
+        release();
+        await service.flushMaintenance();
+        expect(fs.existsSync(playlist)).toBe(true);
+    });
+    it('does not perform synchronous recursive walks or removals during deferred construction', async () => {
+        const walk = vi.spyOn(fs, 'readdirSync');
+        const remove = vi.spyOn(fs, 'rmSync');
+        service = create();
+        expect(walk).not.toHaveBeenCalled();
+        expect(remove).not.toHaveBeenCalled();
+        service.flush();
+        await service.flushMaintenance();
+    });
+    it('evicts old artwork asynchronously using actual bytes and the same ninety-percent target', async () => {
+        const one = artwork('old-one', 30 * 1048576);
+        const two = artwork('old-two', 30 * 1048576);
+        service = create();
+        service.enforceLimit();
+        await service.flushMaintenance();
+        expect(Number(fs.existsSync(one.file)) + Number(fs.existsSync(two.file))).toBe(1);
+    });
+    it('keeps an artwork touched while its asynchronous scan is paused', async () => {
+        const image = artwork('touched', 51 * 1048576);
+        service = create();
+        const nativeStat = fs.promises.stat;
+        let release!: () => void;
+        const gate = new Promise<void>((resolve) => {
+            release = resolve;
+        });
+        let started!: () => void;
+        const entered = new Promise<void>((resolve) => {
+            started = resolve;
+        });
+        vi.spyOn(fs.promises, 'stat').mockImplementation(async (file: any, options?: any) => {
+            if (String(file) === image.file) {
+                started();
+                await gate;
+            }
+            return nativeStat(file, options) as any;
+        });
+        service.enforceLimit();
+        await entered;
+        expect(service.getArtPath(image.url)).toBe(image.file);
+        release();
+        await service.flushMaintenance();
+        expect(fs.existsSync(image.file)).toBe(true);
+    });
+    it('does not resurrect cleared files when maintenance is cancelled during scanning', async () => {
+        const image = artwork('clear-race', 51 * 1048576);
+        service = create();
+        const nativeStat = fs.promises.stat;
+        let release!: () => void;
+        const gate = new Promise<void>((resolve) => {
+            release = resolve;
+        });
+        let started!: () => void;
+        const entered = new Promise<void>((resolve) => {
+            started = resolve;
+        });
+        vi.spyOn(fs.promises, 'stat').mockImplementation(async (file: any, options?: any) => {
+            if (String(file) === image.file) {
+                started();
+                await gate;
+            }
+            return nativeStat(file, options) as any;
+        });
+        service.enforceLimit();
+        await entered;
+        service.clearAll();
+        release();
+        await service.flushMaintenance();
+        expect(fs.existsSync(image.file)).toBe(false);
     });
 });

@@ -73,6 +73,7 @@ export function shouldPrefetch(elapsedMs: number, durationMs: number): boolean {
 export function pickNextTrack(
     items: readonly TrackListItem[] | null | undefined,
     currentPath: string,
+    direction: 'up' | 'down' = 'down',
 ): TrackListItem | null {
     if (!Array.isArray(items) || !currentPath) return null;
     const seen = new Set<string>();
@@ -84,8 +85,9 @@ export function pickNextTrack(
         unique.push(item);
     }
     const index = unique.findIndex((item) => item.path === currentPath);
-    if (index < 0 || index + 1 >= unique.length) return null;
-    return unique[index + 1];
+    const next = index + (direction === 'up' ? -1 : 1);
+    if (index < 0 || next < 0 || next >= unique.length) return null;
+    return unique[next];
 }
 
 /**
@@ -221,6 +223,16 @@ export class PrefetchService {
     private job: ActiveJob | null = null;
     private timer: ReturnType<typeof setInterval> | null = null;
 
+    private directionRevision = 0;
+
+    onDirectionChanged(): void {
+        this.directionRevision++;
+        if (this.job) this.job.token.cancelled = true;
+        this.attempted = false;
+        this.attempts = 0;
+        this.cooldownUntil = 0;
+    }
+
     constructor(private deps: PrefetchServiceDeps) {
         this.timer = setInterval(() => this.tick(), TICK_INTERVAL_MS);
         this.timer.unref?.();
@@ -251,9 +263,7 @@ export class PrefetchService {
             this.anchorAt = Date.now();
             this.anchorPlaying = !!info.isPlaying && !!path;
             this.durationMs = parseTimeToMs(info.duration);
-        } catch (error) {
-            this.dbg(`onTrackUpdate failed: ${(error as Error).message}`);
-        }
+        } catch {}
     }
 
     private tick(): void {
@@ -267,9 +277,7 @@ export class PrefetchService {
             if (!this.anchorPlaying) return;
             if (!shouldPrefetch(this.elapsedNow(), this.durationMs)) return;
             void this.run();
-        } catch (error) {
-            this.dbg(`tick failed: ${(error as Error).message}`);
-        }
+        } catch {}
     }
 
     /** Prefetch settings: the toggle itself plus audio caching (playback reads the same cache). */
@@ -303,42 +311,41 @@ export class PrefetchService {
 
     private async run(): Promise<void> {
         const runKey = this.currentPath;
+        const revision = this.directionRevision;
         if (!runKey) return;
         this.running = true;
         this.attempted = true;
         this.attempts += 1;
         try {
             if (!this.deps.cache.hasCacheRoom()) {
-                this.dbg('skip: cache is full');
                 return;
             }
             let items: unknown;
             try {
                 items = await this.deps.evalPage(buildTrackListScript(runKey));
-            } catch (error) {
-                this.dbg(`list collect failed: ${(error as Error).message}`);
+            } catch {
                 this.retryLater(runKey);
                 return;
             }
-            if (runKey !== this.currentPath) return;
-            const next = pickNextTrack(Array.isArray(items) ? items : null, runKey);
+            if (runKey !== this.currentPath || revision !== this.directionRevision) return;
+            const next = pickNextTrack(
+                Array.isArray(items) ? items : null,
+                runKey,
+                this.deps.store.get('playbackDirection', 'down') === 'up' ? 'up' : 'down',
+            );
             if (!next) {
-                this.dbg('skip: current track is not part of a list');
                 return;
             }
             if (!this.deps.isValidTrackPath(next.path)) {
-                this.dbg(`skip: next path failed validation: ${next.path}`);
                 return;
             }
             const clientId = this.deps.cache.getClientId();
             if (!clientId) {
-                this.dbg('skip: no client_id seen yet');
                 this.retryLater(runKey);
                 return;
             }
             const urnFromId = next.id && /^\d+$/.test(next.id) ? `soundcloud:tracks:${next.id}` : null;
             if (urnFromId && this.deps.cache.isTrackCached(urnFromId)) {
-                this.dbg(`skip: ${urnFromId} already cached`);
                 return;
             }
             const trackUrl = urnFromId
@@ -349,29 +356,24 @@ export class PrefetchService {
             let track: any;
             try {
                 track = await this.deps.fetchJson(trackUrl);
-            } catch (error) {
-                this.dbg(`track fetch failed: ${(error as Error).message}`);
+            } catch {
                 this.retryLater(runKey);
                 return;
             }
-            if (runKey !== this.currentPath) return;
+            if (runKey !== this.currentPath || revision !== this.directionRevision) return;
             const urn = trackUrn(track);
             if (!urn) {
-                this.dbg('skip: api response is not a track');
                 return;
             }
             if (this.deps.cache.isTrackCached(urn)) {
-                this.dbg(`skip: ${urn} already cached`);
                 return;
             }
             const transcoding = pickTranscoding(track?.media?.transcodings, this.deps.cache.getLastMediaKind());
             if (!transcoding) {
-                this.dbg('skip: no usable transcoding');
                 return;
             }
             const token: PrefetchToken = { cancelled: false };
             this.job = { token, targetPath: next.path };
-            this.dbg(`prefetch ${urn} via ${transcoding.kind} for ${next.path}`);
             const stored = await this.deps.cache.prefetchAudio(
                 urn,
                 transcoding.kind,
@@ -379,19 +381,13 @@ export class PrefetchService {
                 token,
             );
             if (!stored && !token.cancelled) {
-                this.dbg(`prefetch download failed for ${urn}`);
                 this.retryLater(runKey);
             }
-        } catch (error) {
-            this.dbg(`prefetch failed: ${(error as Error).message}`);
+        } catch {
             this.retryLater(runKey);
         } finally {
             this.running = false;
             this.job = null;
         }
-    }
-
-    private dbg(_msg: string): void {
-        // no-op: prefetch diagnostics stay out of release logs
     }
 }

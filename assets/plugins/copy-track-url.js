@@ -7,13 +7,9 @@
  */
 
 module.exports = {
-    onEnable() {
-        console.log('Copy Track URL enabled');
-    },
+    onEnable() {},
 
-    onDisable() {
-        console.log('Copy Track URL disabled');
-    },
+    onDisable() {},
 
     contentScript() {
         return `
@@ -30,7 +26,7 @@ module.exports = {
                             var url = link.href.split('?')[0];
                             if (navigator.clipboard && navigator.clipboard.writeText) {
                                 navigator.clipboard.writeText(url).then(function() {
-                                    console.log('[copy-track-url] copied: ' + url);
+
                                 });
                             } else {
                                 var ta = document.createElement('textarea');
@@ -39,7 +35,7 @@ module.exports = {
                                 ta.select();
                                 document.execCommand('copy');
                                 ta.remove();
-                                console.log('[copy-track-url] copied: ' + url);
+
                             }
                         }
                     }

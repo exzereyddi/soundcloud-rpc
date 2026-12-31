@@ -3,8 +3,7 @@ export const audioMonitorScript = `
   // Avoid duplicate injections
   if (window.__soundCloudMonitorActive) return;
   window.__soundCloudMonitorActive = true;
-  
-  console.debug('monitor script injected');
+
   
   // Track current playback state
   let isCurrentlyPlaying = false;
@@ -77,7 +76,7 @@ export const audioMonitorScript = `
       window.__initialStateSent = true;
       
       window.soundcloudAPI.sendTrackUpdate(trackInfo, 'playback-state-change');
-      console.debug('Playbook state change:', trackInfo.isPlaying ? 'playing' : 'paused', trackInfo);
+
     }
   }
   
@@ -104,7 +103,7 @@ export const audioMonitorScript = `
     if (playPauseButton && !playPauseButton.__monitored) {
       playPauseButton.__monitored = true;
       playPauseButton.addEventListener('click', () => {
-        console.debug('Play/pause button');
+
         // Small delay to allow the class to update
         setTimeout(notifyPlaybackStateChange, 50);
       });
@@ -117,7 +116,7 @@ export const audioMonitorScript = `
     if (prevButton && !prevButton.__monitored) {
       prevButton.__monitored = true;
       prevButton.addEventListener('click', () => {
-        console.debug('Previous track button clicked');
+
         currentTrackTitle = '';
         currentTrackAuthor = '';
         currentTrackUrl = '';
@@ -129,7 +128,7 @@ export const audioMonitorScript = `
     if (nextButton && !nextButton.__monitored) {
       nextButton.__monitored = true;
       nextButton.addEventListener('click', () => {
-        console.debug('Next track button clicked');
+
         currentTrackTitle = '';
         currentTrackAuthor = '';
         currentTrackUrl = '';
@@ -143,7 +142,7 @@ export const audioMonitorScript = `
     if (likeButton && !likeButton.__monitored) {
       likeButton.__monitored = true;
       likeButton.addEventListener('click', () => {
-        console.debug('Like button clicked');
+
         setTimeout(notifyPlaybackStateChange, 50);
       });
     }
@@ -165,7 +164,7 @@ export const audioMonitorScript = `
           window.soundcloudAPI.sendTrackUpdate(trackInfo, 'waveform-seek');
         }, 100);
       });
-      console.debug('Waveform click monitoring attached');
+
     }
     
     return !!waveformWrapper;
@@ -184,7 +183,7 @@ export const audioMonitorScript = `
             
             if (!isDragging && timelineElement.__wasDragging) {
               // Dragging ended - update the presence with new position
-              console.debug('Seek completed - updating time position');
+
               setTimeout(() => {
                 const trackInfo = getTrackInfo();
                 currentTrackElapsed = trackInfo.elapsed;
@@ -201,7 +200,7 @@ export const audioMonitorScript = `
         attributes: true,
         attributeFilter: ['class']
       });
-      console.debug('Timeline seek monitoring attached');
+
     }
     
     return !!timelineElement;
@@ -256,14 +255,14 @@ export const audioMonitorScript = `
           characterData: true,
           subtree: true
         });
-        console.debug('Monitoring elapsed time parent element');
+
       } else {
         elapsedObserver.observe(elapsedElement, {
           childList: true,
           characterData: true,
           subtree: true
         });
-        console.debug('Monitoring elapsed time element');
+
       }
       
       return true;
@@ -300,7 +299,10 @@ export const audioMonitorScript = `
     monitorElapsedTime();
     
     // Re-monitor elements if they get replaced/recreated
-    const bodyObserver = new MutationObserver(() => {
+    let controlsTimer = null;
+    const inspectControls = () => {
+      controlsTimer = null;
+      if (document.hidden) return;
       const elapsedEl = document.querySelector('.playbackTimeline__timePassed span:last-child');
       if (elapsedEl && !elapsedObserver) {
         monitorElapsedTime();
@@ -331,6 +333,14 @@ export const audioMonitorScript = `
       if (likeButton && !likeButton.__monitored) {
         monitorPlaybackControls();
       }
+    };
+    const scheduleControls = () => {
+      if (!document.hidden && !controlsTimer) controlsTimer = setTimeout(inspectControls, 200);
+    };
+    const bodyObserver = new MutationObserver(scheduleControls);
+    document.addEventListener('visibilitychange', () => {
+      if (document.hidden) { clearTimeout(controlsTimer); controlsTimer = null; }
+      else scheduleControls();
     });
     
     bodyObserver.observe(document.body, {

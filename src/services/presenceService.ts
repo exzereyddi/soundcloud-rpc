@@ -1,3 +1,4 @@
+import { readPreferences } from '../settings/readPreferences';
 import type ElectronStore = require('electron-store');
 import { ActivityType } from 'discord-api-types/v10';
 import { Client as DiscordClient, SetActivity } from '@xhayper/discord-rpc';
@@ -5,10 +6,27 @@ import { TranslationService } from './translationService';
 import { normalizeTrackInfo } from '../utils/trackParser';
 import type { TrackInfo } from '../types';
 
+/** Request a 500px SoundCloud image for Discord instead of the player thumbnail. */
+export function presenceArtwork(raw: string): string {
+    try {
+        const url = new URL(raw);
+        if (url.protocol !== 'https:' || !/(^|\.)sndcdn\.com$/.test(url.hostname)) return raw;
+        url.pathname = url.pathname.replace(/-(?:large|small|tiny|t?\d+x\d+)\.(jpe?g|png|webp)$/i, '-t500x500.$1');
+        return url.href;
+    } catch {
+        return raw;
+    }
+}
+
+/** Remove the retired loudness placeholder from older saved templates. */
+export function normalizeRpcTemplate(raw: unknown): string {
+    return String(raw ?? '')
+        .replace(/(?:\u{1F50A}\s*)?\{volume\}/gu, '')
+        .trim();
+}
+
 export interface Info {
     rpc: DiscordClient;
-    ready: boolean;
-    autoReconnect: boolean;
 }
 
 export class PresenceService {
@@ -21,12 +39,16 @@ export class PresenceService {
     private logger?: (message: string) => void;
     private lastSentKey = '';
     private lastSentAt = 0;
+    private connection: Promise<boolean> | null = null;
+    private presenceVersion = 0;
+    private pausedAt: number | null = null;
 
     constructor(store: ElectronStore, translationService: TranslationService, logger?: (message: string) => void) {
         this.store = store;
-        this.displayWhenIdling = store.get('displayWhenIdling', false) as boolean;
-        this.displaySCSmallIcon = store.get('displaySCSmallIcon', false) as boolean;
-        this.displayButtons = store.get('displayButtons', false) as boolean;
+        const get = readPreferences(store);
+        this.displayWhenIdling = get('displayWhenIdling', false) as boolean;
+        this.displaySCSmallIcon = get('displaySCSmallIcon', false) as boolean;
+        this.displayButtons = get('displayButtons', false) as boolean;
         this.translationService = translationService;
         this.logger = logger;
 
@@ -34,11 +56,27 @@ export class PresenceService {
             rpc: new DiscordClient({
                 clientId: '1090770350251458592',
             }),
-            ready: false,
-            autoReconnect: true,
         };
 
-        this.info.rpc.login().catch(console.error);
+        void this.ensureConnected();
+    }
+
+    private ensureConnected(): Promise<boolean> {
+        if (this.info.rpc.isConnected) return Promise.resolve(true);
+        if (!this.connection) {
+            this.connection = (async () => {
+                try {
+                    await this.info.rpc.login();
+                    return this.info.rpc.isConnected;
+                } catch (error) {
+                    console.error(error);
+                    return false;
+                }
+            })().finally(() => {
+                this.connection = null;
+            });
+        }
+        return this.connection;
     }
 
     private log(message: string): void {
@@ -81,7 +119,6 @@ export class PresenceService {
                 .replaceAll('{elapsed}', info.elapsed ?? '')
                 .replaceAll('{duration}', info.duration ?? '')
                 .replaceAll('{url}', info.url ?? '')
-                .replaceAll('{volume}', info.volume ?? '')
                 .replace(/\s{2,}/g, ' '),
             128,
         );
@@ -104,12 +141,13 @@ export class PresenceService {
         endTimestamp?: number;
         progressType: 'bar' | 'text' | 'none';
     } {
+        const get = readPreferences(this.store);
         const normalizedTrack = normalizeTrackInfo(
             trackInfo.title,
             trackInfo.author,
-            this.store.get('trackParserEnabled', true) as boolean,
+            get('trackParserEnabled', true) as boolean,
         );
-        const hideTitles = !!this.store.get('rpcHideTitles', false);
+        const hideTitles = !!get('rpcHideTitles', false);
 
         let details: string;
         let state: string;
@@ -123,25 +161,28 @@ export class PresenceService {
                 elapsed: trackInfo.elapsed,
                 duration: trackInfo.duration,
                 url: trackInfo.url,
-                volume:
-                    typeof trackInfo.volume === 'number' && trackInfo.volume >= 0
-                        ? `${Math.round(trackInfo.volume * 100)}%`
-                        : '',
             };
 
             details =
-                this.renderTemplate(String(this.store.get('rpcDetailsTemplate', '')), info) || normalizedTrack.track;
-            state = this.renderTemplate(String(this.store.get('rpcStateTemplate', '')), info) || normalizedTrack.artist;
+                get('rpcDetailsTemplate') === '{none}'
+                    ? ''
+                    : this.renderTemplate(normalizeRpcTemplate(get('rpcDetailsTemplate')), info) ||
+                      normalizedTrack.track;
+            state =
+                get('rpcStateTemplate') === '{none}'
+                    ? ''
+                    : this.renderTemplate(normalizeRpcTemplate(get('rpcStateTemplate')), info) ||
+                      normalizedTrack.artist;
 
             // the parser couldn't split the page title and it already holds the artist:
             // showing the artist as a second line would duplicate it — drop it
             const norm = (s: string) => s.toLowerCase().replace(/\s+/g, ' ').trim();
-            if (state && !this.store.get('rpcStateTemplate') && norm(details).includes(norm(state))) {
+            if (state && !get('rpcStateTemplate') && norm(details).includes(norm(state))) {
                 state = '';
             }
         }
 
-        let progressType = String(this.store.get('rpcProgressType', 'bar')) as 'bar' | 'text' | 'none';
+        let progressType = String(get('rpcProgressType', 'bar')) as 'bar' | 'text' | 'none';
         if (!['bar', 'text', 'none'].includes(progressType)) progressType = 'bar';
 
         const elapsedMilliseconds = Math.max(0, this.parseTimeToMs(trackInfo.elapsed));
@@ -168,12 +209,12 @@ export class PresenceService {
         }
 
         // large image: full artwork / SoundCloud logo / nothing.
-        // (external https URLs don't render as RPC images -> the url mode is gone)
-        let imageType = String(this.store.get('rpcImageType', 'artwork'));
+        // External SoundCloud artwork URLs are supported by the Discord client.
+        let imageType = String(get('rpcImageType', 'artwork'));
         if (!['artwork', 'logo', 'none'].includes(imageType)) imageType = 'artwork';
         let largeImageKey: string | undefined;
         if (imageType === 'artwork' && trackInfo.artwork) {
-            largeImageKey = trackInfo.artwork.replace('50x50.', '500x500.');
+            largeImageKey = presenceArtwork(trackInfo.artwork);
         } else if (imageType === 'logo') {
             largeImageKey = 'soundcloud-logo';
         }
@@ -183,13 +224,14 @@ export class PresenceService {
             if (trackInfo.url) {
                 buttons.push({ label: this.translationService.translate('listenOnSoundcloud'), url: trackInfo.url });
             }
-            const label = this.sanitizeSingleLine(String(this.store.get('rpcCustomButtonLabel', '')), 32);
-            const url = this.sanitizeSingleLine(String(this.store.get('rpcCustomButtonUrl', '')), 400);
+            const label = this.sanitizeSingleLine(String(get('rpcCustomButtonLabel', '')), 32);
+            const url = this.sanitizeSingleLine(String(get('rpcCustomButtonUrl', '')), 400);
             if (label && /^https:\/\//.test(url) && buttons.length < 2) {
                 buttons.push({ label, url });
             }
         }
 
+        if (get('rpcSwapLines', false)) [details, state] = [state, details];
         return {
             details,
             state,
@@ -205,18 +247,63 @@ export class PresenceService {
         };
     }
 
+    private activityName(track: TrackInfo): string {
+        const get = readPreferences(this.store);
+        const choice = get('rpcHeaderPreset', 'default');
+        const text =
+            choice === 'title'
+                ? track.title
+                : choice === 'artist'
+                  ? track.author
+                  : choice === 'custom'
+                    ? String(get('rpcHeaderText', 'SoundCloud'))
+                    : 'SoundCloud';
+        return this.sanitizeSingleLine(text, 64) || 'SoundCloud';
+    }
+    private pausedDisplay(track: TrackInfo) {
+        const display = this.buildDisplay(track);
+        const pause =
+            this.sanitizeSingleLine(String(this.store.get('rpcIdleText', '')), 60) ||
+            this.translationService.translate('paused');
+        const title = track.title
+            ? display.details || track.title
+            : this.translationService.translate('listeningToSoundcloud');
+        const titleFirst = this.store.get('rpcPauseOrder', 'pause-first') === 'title-first';
+        return {
+            details: this.store.get('rpcDetailsTemplate') === '{none}' ? '' : titleFirst ? title : pause,
+            state: this.store.get('rpcStateTemplate') === '{none}' ? '' : titleFirst ? pause : title,
+            largeImageKey: display.largeImageKey,
+            smallImageKey: this.displaySCSmallIcon ? 'soundcloud-logo' : undefined,
+        };
+    }
+
     /** Same display info for the settings preview ("what Discord will show"). */
-    getPreviewInfo(
-        trackInfo: TrackInfo,
-    ): (ReturnType<PresenceService['buildDisplay']> & { playing: true }) | { playing: false; idleLabel: string } {
+    getPreviewInfo(trackInfo: TrackInfo):
+        | (ReturnType<PresenceService['buildDisplay']> & { playing: true; name: string })
+        | {
+              playing: false;
+              idleLabel: string;
+              details: string;
+              state: string;
+              largeImageKey?: string;
+              smallImageKey?: string;
+              name: string;
+          } {
         if (trackInfo.isPlaying && trackInfo.title) {
-            return { playing: true, ...this.buildDisplay(trackInfo) };
+            return { playing: true, ...this.buildDisplay(trackInfo), name: this.activityName(trackInfo) };
         }
-        const idle = this.sanitizeSingleLine(String(this.store.get('rpcIdleText', '')), 60);
-        return { playing: false, idleLabel: idle || this.translationService.translate('paused') };
+        return {
+            playing: false,
+            idleLabel: this.translationService.translate('paused'),
+            ...this.pausedDisplay(trackInfo),
+            name: this.activityName(trackInfo),
+        };
     }
 
     async updatePresence(trackInfo: TrackInfo): Promise<void> {
+        const version = ++this.presenceVersion;
+        if (trackInfo.isPlaying) this.pausedAt = null;
+        else this.pausedAt ??= Date.now();
         try {
             if (!this.store.get('discordRichPresence')) {
                 this.clearActivity();
@@ -225,7 +312,6 @@ export class PresenceService {
 
             if (trackInfo.isPlaying) {
                 if (!trackInfo.title || !trackInfo.author) {
-                    console.log('Incomplete track info:', trackInfo);
                     return;
                 }
 
@@ -233,33 +319,25 @@ export class PresenceService {
 
                 // Discord IPC chokes on per-second activity pushes: resend only
                 // when the track or the rendered output actually changes.
-                // Volume is stripped from the key: dragging the volume slider must
-                // not break the throttle (updates still land within the window).
-                const volumeStr =
-                    typeof trackInfo.volume === 'number' && trackInfo.volume >= 0
-                        ? `${Math.round(trackInfo.volume * 100)}%`
-                        : '';
-                const stripVolume = (s: string) => (volumeStr ? s.split(volumeStr).join('{v}') : s);
                 const dedupeKey = [
                     trackInfo.title,
                     trackInfo.author,
                     trackInfo.url,
                     trackInfo.duration,
-                    stripVolume(display.details),
-                    stripVolume(display.state),
+                    display.details,
+                    display.state,
+                    this.activityName(trackInfo),
                     display.largeImageKey,
+                    display.progressType,
+                    display.smallImageKey,
+                    JSON.stringify(display.buttons),
                 ].join('|');
                 if (dedupeKey === this.lastSentKey && Date.now() - this.lastSentAt < 15000) {
                     return;
                 }
+                if (!(await this.ensureConnected()) || version !== this.presenceVersion) return;
                 this.lastSentKey = dedupeKey;
                 this.lastSentAt = Date.now();
-
-                if (!this.info.rpc.isConnected) {
-                    if (await !this.info.rpc.login().catch(console.error)) {
-                        return;
-                    }
-                }
 
                 // last-line defense: the two activity lines must never print the same text,
                 // whatever the page title/parser/template produced
@@ -272,9 +350,11 @@ export class PresenceService {
                 if (similar(finalDetails, finalState)) finalState = '';
 
                 const activity: SetActivity = {
+                    name: this.activityName(trackInfo),
                     type: ActivityType.Listening,
-                    details: `${finalDetails}${finalDetails.length < 2 ? '⠀⠀' : ''}`,
-                    state: `${finalState}${finalState.length < 2 ? '⠀⠀' : ''}`,
+                    details: finalDetails || undefined,
+                    state: finalState || undefined,
+                    statusDisplayType: 2,
                     instance: false,
                 };
                 if (display.startTimestamp && display.endTimestamp) {
@@ -299,18 +379,20 @@ export class PresenceService {
                     this.log(`rpc throw: ${String(e?.message ?? e)}`);
                 }
             } else if (this.displayWhenIdling && this.store.get('discordRichPresence')) {
+                if (!(await this.ensureConnected()) || version !== this.presenceVersion) return;
                 this.lastSentKey = '';
                 this.lastSentAt = 0;
-                const idle = this.sanitizeSingleLine(String(this.store.get('rpcIdleText', '')), 60);
-                const pausedLabel = idle || this.translationService.translate('paused');
+                const display = this.pausedDisplay(trackInfo);
 
                 this.info.rpc.user?.setActivity({
-                    details: this.translationService.translate('listeningToSoundcloud'),
-                    state: pausedLabel,
-                    largeImageKey: 'idling',
-                    largeImageText: pausedLabel,
-                    smallImageKey: 'soundcloud-logo',
-                    smallImageText: 'SoundCloud',
+                    name: this.activityName(trackInfo),
+                    type: ActivityType.Listening,
+                    statusDisplayType: 2,
+                    startTimestamp: this.pausedAt ?? Date.now(),
+                    details: display.details || undefined,
+                    state: display.state || undefined,
+                    largeImageKey: display.largeImageKey,
+                    smallImageKey: display.smallImageKey,
                     instance: false,
                 });
             } else {
@@ -335,15 +417,15 @@ export class PresenceService {
         }
     }
 
-    public setStatusDisplayType(_statusDisplayType: number): void {
-        // kept for settings compatibility; the value is no longer sent to Discord
-    }
-
     public isConnected(): boolean {
         return this.info.rpc.isConnected;
     }
 
     public clearActivity(): void {
+        this.presenceVersion++;
+        this.pausedAt = null;
+        this.lastSentKey = '';
+        this.lastSentAt = 0;
         this.info.rpc.user?.clearActivity();
     }
 

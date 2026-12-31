@@ -39,7 +39,6 @@ export class ThemeService {
         try {
             if (!existsSync(this.themesPath)) {
                 require('fs').mkdirSync(this.themesPath, { recursive: true });
-                console.log(`Created themes directory at: ${this.themesPath}`);
             }
             this.seedBundledThemes();
         } catch (error) {
@@ -61,7 +60,6 @@ export class ThemeService {
                 try {
                     const css = readFileSync(join(bundledDir, file), 'utf-8');
                     writeFileSync(join(this.themesPath, file), css);
-                    console.log(`Seeded bundled theme: ${file}`);
                 } catch {
                     // ignore single theme copy failure
                 }
@@ -96,8 +94,6 @@ export class ThemeService {
                             css,
                             metadata,
                         });
-
-                        console.log(`Loaded custom theme: ${themeName}`);
                     } catch (error) {
                         console.error(`Failed to load theme ${file}:`, error);
                     }
@@ -223,7 +219,6 @@ export class ThemeService {
             // Notify listeners so UI can update immediately
             this.emitter.emit('custom-theme-updated', themeName);
 
-            console.log(`Applied custom theme: ${themeName}`);
             return true;
         } catch (error) {
             console.error('Failed to apply custom theme:', error);
@@ -238,7 +233,6 @@ export class ThemeService {
             // Notify listeners to remove style
             this.emitter.emit('custom-theme-updated', null);
 
-            console.log('Removed custom theme');
             return true;
         } catch (error) {
             console.error('Failed to remove custom theme:', error);

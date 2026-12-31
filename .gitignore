@@ -3,3 +3,15 @@ node_modules
 build
 tsc
 **/.DS_Store
+
+# Local account data and generated diagnostics
+/Data/
+/cache/
+/page-snapshots/
+/page-positions.json
+/config.json
+/.env
+/.env.*
+!/.env.example
+*.log
+*.cpuprofile

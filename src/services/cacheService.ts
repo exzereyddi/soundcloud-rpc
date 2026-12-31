@@ -1,4 +1,5 @@
-import { app, net, protocol, type Session } from 'electron';
+import { readPreferences } from '../settings/readPreferences';
+import { app, protocol, type Session } from 'electron';
 import * as crypto from 'crypto';
 import { Readable } from 'stream';
 import * as fs from 'fs';
@@ -141,14 +142,43 @@ export function apiCacheKey(u: URL, dropParams: ReadonlySet<string> = API_DROP_P
     return `${u.pathname}?${params.join('&')}`;
 }
 
+/** Cursor/offset pagination must not inherit the short freshness window of page one. */
+export function isFirstApiPage(url: URL): boolean {
+    for (const [key, value] of url.searchParams) {
+        if (!value) continue;
+        if (key === 'offset' && !/^0+$/.test(value)) return false;
+        if (['cursor', 'next_href', 'before', 'after', 'last_id', 'linked_partitioning_cursor'].includes(key))
+            return false;
+        if (key === 'page' && value !== '0' && value !== '1') return false;
+    }
+    return true;
+}
+
 /** Folder name used for a track's HLS cache. */
 export function hlsFolderName(urn: string): string {
     return 'h_' + urn.replace(/[^A-Za-z0-9._-]/g, '_');
 }
 
-/** sha256 hex digest of an artwork URL — the stable cache key. */
+/** sha256 hex digest of an artwork URL � the stable cache key. */
 export function artHash(url: string): string {
     return crypto.createHash('sha256').update(url).digest('hex');
+}
+
+/** Only public SoundCloud CDN artwork can populate the on-demand artwork protocol. */
+export function isPublicArtworkUrl(raw: string): boolean {
+    if (!raw.includes('sndcdn.com/')) return false;
+    try {
+        const url = new URL(raw);
+        return (
+            url.protocol === 'https:' &&
+            !url.username &&
+            !url.password &&
+            (url.hostname === 'sndcdn.com' || url.hostname.endsWith('.sndcdn.com')) &&
+            (url.pathname.startsWith('/artworks') || url.pathname.startsWith('/avatars'))
+        );
+    } catch {
+        return false;
+    }
 }
 
 /** File extension for a cached artwork, taken from the URL pathname (safe subset only). */
@@ -193,18 +223,22 @@ export function writeArtAtomic(artDir: string, rel: string, buffer: Buffer): str
 
 /** api-v2 GET endpoints that are safe to pre-save (list pages, not personal/live data). */
 const API_CACHE_PATH_RE: RegExp[] = [
+    /^\/users\/\d+$/, // Public user metadata blocks the likes route while loading.
     /^\/users\/\d+\/likes/,
     /^\/users\/\d+\/track_likes/,
     /^\/me\/track_likes\/ids/,
-    /^\/users\/\d+\/(tracks|playlists|playlists_without_albums|albums|reposts|track_and_playlist_reposts|popular-tracks|comments|followings)/,
+    /^\/users\/\d+\/(tracks|playlists|playlists_without_albums|albums|reposts|track_and_playlist_reposts|popular-tracks|comments|followings|followers)/,
     /^\/stream/,
     /^\/tracks\/\d+\/related/,
+    /^\/search(?:\/(tracks|users|playlists|albums))?$/,
+    /^\/mixed-selections$/,
+    /^\/me\/play-history\/tracks$/,
 ];
 
 /**
  * Query params that must not take part in the cache key.
  * request_uuid/consent_state/amplitude_session_id are unique PER REQUEST or per
- * session — with them in the key every fetch was a brand-new cache entry and
+ * session � with them in the key every fetch was a brand-new cache entry and
  * redirects could never hit (apiRedirected was always 0).
  */
 const API_DROP_PARAMS = new Set([
@@ -237,6 +271,8 @@ export class CacheService {
     private audioDir: string;
     private artDir: string;
     private apiDir: string;
+    private apiPageDir: string;
+    private apiNamespace: boolean;
     private hlsDir: string;
     private audioIndexFile: string;
     private apiIndexFile: string;
@@ -245,12 +281,45 @@ export class CacheService {
     private playedFile: string;
     private audioIndex = new Map<string, AudioEntry>();
     private apiIndex = new Map<string, string>();
+    private snapshotPage: ((url: string) => string | null) | null = null;
+    private bypassStoredApi = false;
+    setBypassStoredApi(bypass: boolean): void {
+        if (this.bypassStoredApi !== bypass) {
+            this.apiMemoryEpoch++;
+            this.apiMemory.clear();
+            this.apiMemoryBytes = 0;
+        }
+        this.bypassStoredApi = bypass;
+    }
+    setSnapshotPageProvider(provider: ((url: string) => string | null) | null): void {
+        this.snapshotPage = provider;
+    }
+    private apiMemory = new Map<string, { bytes: Buffer; savedAt: number }>();
+    private apiMemoryBytes = 0;
+    private apiMemoryEpoch = 0;
+    private apiDiskIndex = new Map<string, string>();
+    private apiWriteQueue: {
+        key: string;
+        file: string;
+        bytes: Buffer;
+        savedAt: number;
+        version: number;
+        epoch: number;
+    }[] = [];
+    private apiWriteBytes = 0;
+    private apiWriteTask: Promise<void> | null = null;
+    private apiWriteVersions = new Map<string, number>();
+    private apiWriteSerial = 0;
+    private apiWriteEpoch = 0;
+    private apiIndexDirty = false;
+    private apiVolatileFiles = new Set<string>();
+
     private hlsIndex = new Map<string, HlsEntry>();
     private artIndex = new Map<string, ArtEntry>();
-    private pendingApi = new Set<string>();
     private pendingHls = new Set<string>();
     private pendingAudio = new Set<string>();
-    private pendingArt = new Set<string>();
+    private pendingArt = new Map<string, Promise<string | null>>();
+    private artSources = new Map<string, string>();
     private played: Record<string, PlayedEntry> = {};
     private playedUrls: Record<string, PlayedUrlEntry> = {};
     private playedUrlsFile: string;
@@ -258,7 +327,7 @@ export class CacheService {
     private playedSaveTimer: ReturnType<typeof setTimeout> | null = null;
     private artSaveTimer: ReturnType<typeof setTimeout> | null = null;
     private lastPlayedUrn: string | null = null;
-    /** Protocol of the media stream the player asked for last — a prefetch should match it. */
+    /** Protocol of the media stream the player asked for last � a prefetch should match it. */
     private lastMediaKind: 'progressive' | 'hls' | null = null;
     private evictTimer: ReturnType<typeof setTimeout> | null = null;
     private stats: Stats = {
@@ -279,15 +348,37 @@ export class CacheService {
     private statsFile: string;
     private statsDirty = false;
     private statsTimer: ReturnType<typeof setInterval> | null = null;
+    private cacheSettings = { audio: true, art: true, pages: true, apiTtl: 60, maxMB: DEFAULT_CACHE_MAX_MB };
+    private clientId = '';
 
-    constructor(private store: any) {
+    private maintenanceTimer: ReturnType<typeof setTimeout> | null = null;
+    private maintenanceTask: Promise<void> | null = null;
+    private maintenanceEpoch = 0;
+    private maintenanceClearEpoch = 0;
+    private maintenanceStopped = false;
+    private maintenanceRepairPending = false;
+
+    constructor(
+        private store: any,
+        namespace?: string,
+        private options: { deferMaintenance?: boolean } = {},
+    ) {
+        this.refreshSettings();
+        this.clientId = String(this.store.get('lastClientId', '') ?? '');
         this.baseDir = path.join(app.getPath('userData'), 'cache');
         this.audioDir = path.join(this.baseDir, 'audio');
         this.artDir = path.join(this.baseDir, 'art');
-        this.apiDir = path.join(this.baseDir, 'api');
+        this.apiDir = path.join(this.baseDir, 'api'); // Shared HLS metadata remains with the audio cache.
+        this.apiNamespace = namespace !== undefined;
+        const accountDir =
+            namespace === undefined
+                ? this.baseDir
+                : path.join(this.baseDir, 'api-accounts', crypto.createHash('sha256').update(namespace).digest('hex'));
+        this.apiPageDir = namespace === undefined ? this.apiDir : path.join(accountDir, 'pages');
         this.hlsDir = path.join(this.baseDir, 'hls');
         this.audioIndexFile = path.join(this.baseDir, 'audio-index.json');
-        this.apiIndexFile = path.join(this.baseDir, 'api-index.json');
+        this.apiIndexFile =
+            namespace === undefined ? path.join(this.baseDir, 'api-index.json') : path.join(accountDir, 'index.json');
         this.hlsIndexFile = path.join(this.baseDir, 'hls-index.json');
         this.artIndexFile = path.join(this.baseDir, 'art-index.json');
         this.playedFile = path.join(this.baseDir, 'played.json');
@@ -297,13 +388,22 @@ export class CacheService {
             mkdirRecursive(this.audioDir);
             mkdirRecursive(this.artDir);
             mkdirRecursive(this.apiDir);
+            mkdirRecursive(this.apiPageDir);
             mkdirRecursive(this.hlsDir);
             this.loadAudioIndex();
             this.loadApiIndex();
             this.loadHlsIndex();
             this.loadArtIndex();
-            this.repairBrokenHlsCaches();
-            this.enforceLimit();
+            if (this.options.deferMaintenance) {
+                this.maintenanceTimer = setTimeout(() => {
+                    this.maintenanceTimer = null;
+                    this.startMaintenance(true);
+                }, 0);
+                this.maintenanceTimer.unref?.();
+            } else {
+                this.repairBrokenHlsCaches();
+                this.enforceLimit();
+            }
             this.loadPlayed();
             this.loadPlayedUrls();
             this.writeStats();
@@ -323,6 +423,7 @@ export class CacheService {
         try {
             if (fs.existsSync(this.apiIndexFile)) {
                 this.apiIndex = new Map(Object.entries(JSON.parse(fs.readFileSync(this.apiIndexFile, 'utf-8'))));
+                this.apiDiskIndex = new Map(this.apiIndex);
             }
         } catch (error) {
             console.error('[cache] failed to load api index:', error);
@@ -436,7 +537,6 @@ export class CacheService {
                     fs.rmSync(path.join(this.hlsDir, folder), { recursive: true, force: true });
                     this.hlsIndex.delete(urn);
                     changed = true;
-                    console.log(`[cache] dropped broken hls cache: ${urn}`);
                 }
             } catch {
                 // leave entry alone if unreadable
@@ -518,8 +618,8 @@ export class CacheService {
     }
 
     /** Serves cached files with Range support so seeking keeps working. */
-    registerProtocol() {
-        protocol.handle('sc-cache', async (request) => {
+    registerProtocol(session?: Session) {
+        (session?.protocol ?? protocol).handle('sc-cache', async (request) => {
             try {
                 const u = new URL(request.url);
                 const host = u.host;
@@ -579,17 +679,44 @@ export class CacheService {
                 if (!id || !idOk) {
                     return new Response(null, { status: 400 });
                 }
+                if (
+                    host === 'api' &&
+                    this.apiNamespace &&
+                    !id.startsWith('p_') &&
+                    ![...this.hlsIndex.values()].some((entry) => entry.file === id)
+                ) {
+                    return new Response(null, { status: 404 });
+                }
+                const apiRoot = this.apiNamespace && id.startsWith('p_') ? this.apiPageDir : this.apiDir;
+                if (host === 'api') {
+                    const entry = this.getApiMemory(id);
+                    if (entry) return this.apiBufferResponse(entry.bytes, request.headers.get('range'));
+                }
                 const filePath =
                     host === 'audio'
                         ? path.join(this.audioDir, id)
                         : host === 'api'
-                          ? path.join(this.apiDir, id)
+                          ? path.join(apiRoot, id)
                           : path.join(this.artDir, id);
-                const allowedRoot = host === 'audio' ? this.audioDir : host === 'api' ? this.apiDir : this.artDir;
+                const allowedRoot = host === 'audio' ? this.audioDir : host === 'api' ? apiRoot : this.artDir;
+                if (host === 'art' && !fs.existsSync(filePath)) {
+                    const source = this.artSources.get(id);
+                    const pending = this.pendingArt.get(id);
+                    if (pending || source) {
+                        const downloaded = await (pending ?? this.fetchArtAsync(source!, session));
+                        if (!downloaded) return new Response(null, { status: 502 });
+                    }
+                }
                 if (!filePath.startsWith(allowedRoot) || !fs.existsSync(filePath)) {
                     return new Response(null, { status: 404 });
                 }
                 const stat = fs.statSync(filePath);
+                if (host === 'api') {
+                    const epoch = this.apiMemoryEpoch;
+                    const bytes = await fs.promises.readFile(filePath);
+                    if (epoch === this.apiMemoryEpoch) this.rememberApiMemory(id, bytes, stat.mtimeMs);
+                    return this.apiBufferResponse(bytes, request.headers.get('range'));
+                }
                 const contentType =
                     host === 'api'
                         ? 'application/json; charset=utf-8'
@@ -601,7 +728,7 @@ export class CacheService {
                               ? 'audio/mpeg'
                               : 'image/jpeg';
                 const extraHeaders: Record<string, string> =
-                    host === 'api' ? { 'Access-Control-Allow-Origin': '*' } : {};
+                    host === 'api' || host === 'art' ? { 'Access-Control-Allow-Origin': '*' } : {};
 
                 const rangeHeader = request.headers.get('range');
                 if (rangeHeader) {
@@ -641,11 +768,21 @@ export class CacheService {
     }
 
     /** Wires request interception into a browser session. */
+    private localPlaybackOnly = false;
+    public setLocalPlaybackOnly(value: boolean): void {
+        this.localPlaybackOnly = value;
+    }
+
     hook(session: Session, blocker?: any) {
         session.webRequest.onBeforeRequest({ urls: ['<all_urls>'] }, (details, callback) => {
             try {
+                if (
+                    this.localPlaybackOnly &&
+                    /^https:\/\/(?:cf-|media-|hls-|audio-|preview-)[^/]*\.sndcdn\.com\//.test(details.url)
+                )
+                    return callback({ cancel: true });
                 // fetches issued from (service/shared) workers cannot follow our
-                // sc-cache:// redirects — Chromium dies with "Failed to convert
+                // sc-cache:// redirects � Chromium dies with "Failed to convert
                 // value to 'Response'" console spam and the fetch breaks. Let the
                 // adblocker handle those, the cache leaves them untouched.
                 const frameType = (details as unknown as { frame?: { type?: string } }).frame?.type ?? '';
@@ -680,7 +817,7 @@ export class CacheService {
                     // remember the protocol the player itself uses so a prefetch can match it
                     if (isProgressive) this.lastMediaKind = 'progressive';
                     else if (isHls) this.lastMediaKind = 'hls';
-                    if (this.store.get('cacheAudioEnabled', true)) {
+                    if (this.cacheSettings.audio) {
                         if (isProgressive) {
                             const entry = this.audioIndex.get(urn);
                             if (entry && fs.existsSync(path.join(this.audioDir, entry.file))) {
@@ -691,6 +828,7 @@ export class CacheService {
                                     redirectURL: `sc-cache://audio/${encodeURIComponent(entry.file)}`,
                                 });
                             }
+                            if (this.localPlaybackOnly) return callback({ cancel: true });
                             this.fetchProgressiveAsync(urn, url);
                         } else if (isHls) {
                             this.stats.hlsSeen++;
@@ -702,53 +840,76 @@ export class CacheService {
                                 this.statsDirty = true;
                                 return callback({ redirectURL: `sc-cache://api/${entry.file}` });
                             }
+                            if (this.localPlaybackOnly) return callback({ cancel: true });
                             this.fetchHlsAsync(urn, url);
                         }
                     }
                     // never let the adblocker touch media streams
-                    return callback({});
+                    return callback(this.localPlaybackOnly ? { cancel: true } : {});
                 }
 
                 if (url.startsWith('https://api-v2.soundcloud.com/') && details.method === 'GET') {
+                    // Main-process refreshes must reach the server rather than read their own snapshot.
+                    if (details.webContentsId === -1) return callback({});
                     const u = new URL(url);
                     if (API_CACHE_PATH_RE.some((re) => re.test(u.pathname))) {
+                        if (!this.cacheSettings.pages) return callback({});
+                        const snapshot = this.snapshotPage?.(url);
+                        if (snapshot !== null && snapshot !== undefined) {
+                            const key = this.apiKey(u);
+                            const file =
+                                (this.apiNamespace ? 'p_' : '') +
+                                crypto.createHash('sha256').update(key).digest('hex') +
+                                '.json';
+                            this.rememberApiMemory(file, Buffer.from(snapshot, 'utf8'), Date.now());
+                            this.stats.apiRedirected++;
+                            this.statsDirty = true;
+                            return callback({ redirectURL: `sc-cache://api/${file}` });
+                        }
+                        if (this.bypassStoredApi) return callback({});
                         this.stats.apiSeen++;
                         this.statsDirty = true;
                         const key = this.apiKey(u);
                         const fileName = this.apiIndex.get(key);
                         if (fileName) {
-                            const filePath = path.join(this.apiDir, fileName);
-                            if (fs.existsSync(filePath) && !this.isApiStale(filePath)) {
+                            const filePath = path.join(this.apiPageDir, fileName);
+                            const memory = this.getApiMemory(fileName);
+                            const fresh = memory
+                                ? !this.apiTimestampStale(memory.savedAt, isFirstApiPage(u))
+                                : !this.apiVolatileFiles.has(fileName) &&
+                                  fs.existsSync(filePath) &&
+                                  !this.isApiStale(filePath, isFirstApiPage(u));
+                            if (fresh) {
                                 this.stats.apiRedirected++;
                                 this.statsDirty = true;
                                 return callback({ redirectURL: `sc-cache://api/${fileName}` });
                             }
-                            // stale page — serve network and revalidate in the background
+                            // The renderer observer captures the single native network response.
                             this.apiIndex.delete(key);
-                            this.fetchApiAsync(key, url, true);
-                        } else {
-                            this.fetchApiAsync(key, url);
+                            this.dropApiMemory(fileName);
                         }
                         return callback({});
                     }
                 }
 
-                if (this.store.get('cacheArtEnabled', true) && url.includes('sndcdn.com/')) {
-                    const u = new URL(url);
-                    const isArt = u.pathname.includes('/artworks') || u.pathname.includes('/avatars');
-                    if (isArt) {
-                        this.stats.artSeen++;
+                if (this.cacheSettings.art && isPublicArtworkUrl(url)) {
+                    // session.fetch is a main-process request. It must reach the CDN once,
+                    // while browser image requests join the sc-cache single-flight entry.
+                    if ((details.webContentsId ?? -1) < 0 && this.pendingArt.size > 0) return callback({});
+                    this.stats.artSeen++;
+                    this.statsDirty = true;
+                    const cached = this.resolveArt(url);
+                    if (cached) {
+                        this.stats.artRedirected++;
                         this.statsDirty = true;
-                        const cached = this.resolveArt(url);
-                        if (cached) {
-                            this.stats.artRedirected++;
-                            this.statsDirty = true;
-                            const rel = path.relative(this.artDir, cached).split(path.sep).join('/');
-                            return callback({ redirectURL: `sc-cache://art/${rel}` });
-                        }
-                        this.fetchArtAsync(url);
-                        return callback({});
+                        const rel = path.relative(this.artDir, cached).split(path.sep).join('/');
+                        return callback({ redirectURL: `sc-cache://art/${rel}` });
                     }
+                    const rel = artRelPath(url);
+                    this.artSources.set(rel, url);
+                    // Cancelled browser requests may never consume their protocol redirect.
+                    if (this.artSources.size > 2048) this.artSources.delete(this.artSources.keys().next().value!);
+                    return callback({ redirectURL: `sc-cache://art/${rel}` });
                 }
             } catch (error) {
                 this.logError(`onBeforeRequest: ${(error as Error).message}`);
@@ -771,58 +932,180 @@ export class CacheService {
 
     /**
      * api page cache freshness: full TTL (cacheApiTtl minutes, default 60) for
-     * paged lists, a short 3-minute TTL for offset=0 — the first page must stay
+     * paged lists, a short 3-minute TTL for offset=0 � the first page must stay
      * almost-fresh so new likes are never hidden for long, while back-and-forth
      * navigation inside that window is instant.
      */
+    private apiTimestampStale(savedAt: number, isFirstPage = false): boolean {
+        return Date.now() - savedAt > (isFirstPage ? 3 : this.cacheSettings.apiTtl) * 60_000;
+    }
+
     private isApiStale(filePath: string, isFirstPage = false): boolean {
-        let minutes: number;
-        if (isFirstPage) {
-            minutes = 3;
-        } else {
-            const minutesRaw = parseInt(String(this.store.get('cacheApiTtl', 60)), 10);
-            minutes = Number.isFinite(minutesRaw) ? Math.min(10080, Math.max(5, minutesRaw)) : 60;
-        }
         try {
-            return Date.now() - fs.statSync(filePath).mtimeMs > minutes * 60_000;
+            return this.apiTimestampStale(fs.statSync(filePath).mtimeMs, isFirstPage);
         } catch {
             return true;
         }
     }
 
-    private fetchApiAsync(key: string, url: string, force = false) {
-        if (this.pendingApi.has(key) || (!force && this.apiIndex.has(key))) return;
-        this.pendingApi.add(key);
-        (async () => {
-            try {
-                const authCookie = this.getAuthCookie();
-                const res = await net.fetch(url, {
-                    headers: {
-                        Accept: 'application/json',
-                        'User-Agent':
-                            'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
-                        Referer: 'https://soundcloud.com/',
-                        // cookie VALUE in an Authorization header — cookie auth alone gets 401
-                        ...(authCookie ? { Authorization: `OAuth ${authCookie}` } : {}),
-                    },
-                });
-                if (!res.ok) throw new Error(`api HTTP ${res.status}`);
-                const text = await res.text();
-                if (text.length > 8 * 1024 * 1024) throw new Error('api payload too large');
-                JSON.parse(text); // sanity check: must be valid json
-                const hash = crypto.createHash('sha256').update(key).digest('hex');
-                const fileName = hash + '.json';
-                fs.writeFileSync(path.join(this.apiDir, fileName), text);
-                this.apiIndex.set(key, fileName);
-                this.saveApiIndex();
-                this.stats.apiFetched++;
-                this.statsDirty = true;
-            } catch (error) {
-                this.logError(`api ${(error as Error).message} <- ${key.slice(0, 80)}`);
-            } finally {
-                this.pendingApi.delete(key);
-            }
-        })();
+    private getApiMemory(file: string): { bytes: Buffer; savedAt: number } | undefined {
+        const entry = this.apiMemory.get(file);
+        if (entry) {
+            this.apiMemory.delete(file);
+            this.apiMemory.set(file, entry);
+        }
+        return entry;
+    }
+
+    private dropApiMemory(file: string): void {
+        // A pending/failed replacement must never fall back to an older disk body.
+        if (this.apiVolatileFiles.delete(file)) {
+            for (const [key, value] of this.apiIndex) if (value === file) this.apiIndex.delete(key);
+        }
+        const entry = this.apiMemory.get(file);
+        if (entry) this.apiMemoryBytes -= entry.bytes.byteLength;
+        this.apiMemory.delete(file);
+    }
+
+    private rememberApiMemory(file: string, bytes: Buffer, savedAt: number): void {
+        this.dropApiMemory(file);
+        if (bytes.byteLength > 20 * 1024 * 1024) return;
+        this.apiMemory.set(file, { bytes, savedAt });
+        this.apiMemoryBytes += bytes.byteLength;
+        while (this.apiMemory.size > 128 || this.apiMemoryBytes > 20 * 1024 * 1024) {
+            this.dropApiMemory(this.apiMemory.keys().next().value!);
+        }
+    }
+
+    private apiBufferResponse(bytes: Buffer, range: string | null): Response {
+        let start = 0;
+        let end = bytes.byteLength - 1;
+        if (range) {
+            const match = /bytes=(\d*)-(\d*)/.exec(range);
+            start = match?.[1] ? parseInt(match[1], 10) : 0;
+            end = match?.[2] ? parseInt(match[2], 10) : end;
+            if (isNaN(start) || start < 0) start = 0;
+            if (isNaN(end) || end >= bytes.byteLength) end = bytes.byteLength - 1;
+            if (start > end) return new Response(null, { status: 416 });
+        }
+        const headers: Record<string, string> = {
+            'Content-Type': 'application/json; charset=utf-8',
+            'Content-Length': String(range ? end - start + 1 : bytes.byteLength),
+            'Accept-Ranges': 'bytes',
+            'Access-Control-Allow-Origin': '*',
+        };
+        if (range) headers['Content-Range'] = `bytes ${start}-${end}/${bytes.byteLength}`;
+        return new Response(new Uint8Array(range ? bytes.subarray(start, end + 1) : bytes), {
+            status: range ? 206 : 200,
+            headers,
+        });
+    }
+
+    /** Store a bounded copy of an already completed native renderer API request. */
+    captureApiResponse(url: string, text: string): boolean {
+        if (!this.cacheSettings.pages) return false;
+        if (typeof url !== 'string' || typeof text !== 'string' || url.length > 16384) return false;
+        if (Buffer.byteLength(text, 'utf8') > 8 * 1024 * 1024) return false;
+        try {
+            const parsed = new URL(url);
+            if (parsed.origin !== 'https://api-v2.soundcloud.com' || parsed.username || parsed.password) return false;
+            if (!API_CACHE_PATH_RE.some((re) => re.test(parsed.pathname))) return false;
+            JSON.parse(text);
+            const key = this.apiKey(parsed);
+            const fileName =
+                (this.apiNamespace ? 'p_' : '') + crypto.createHash('sha256').update(key).digest('hex') + '.json';
+            const bytes = Buffer.from(text, 'utf8');
+            if (this.apiWriteQueue.length >= 32 || this.apiWriteBytes + bytes.byteLength > 20 * 1024 * 1024)
+                return false;
+            const savedAt = Date.now();
+            const version = ++this.apiWriteSerial;
+            this.apiMemoryEpoch++;
+            this.rememberApiMemory(fileName, bytes, savedAt);
+            this.apiIndex.set(key, fileName);
+            this.apiWriteVersions.set(key, version);
+            this.apiVolatileFiles.add(fileName);
+            this.apiWriteQueue.push({ key, file: fileName, bytes, savedAt, version, epoch: this.apiWriteEpoch });
+            this.apiWriteBytes += bytes.byteLength;
+            this.startApiWrites();
+            this.stats.apiFetched++;
+            this.statsDirty = true;
+            return true;
+        } catch (error) {
+            this.logError(`api capture ${(error as Error).message}`);
+            return false;
+        }
+    }
+
+    /** Await this during normal shutdown before allowing Electron to exit. */
+    async flushApiWrites(): Promise<void> {
+        this.startApiWrites();
+        while (this.apiWriteTask) await this.apiWriteTask;
+    }
+
+    private startApiWrites(): void {
+        if (this.apiWriteTask || (!this.apiWriteQueue.length && !this.apiIndexDirty)) return;
+        this.apiWriteTask = Promise.resolve()
+            .then(async () => {
+                while (this.apiWriteQueue.length || this.apiIndexDirty) {
+                    while (this.apiWriteQueue.length) {
+                        const job = this.apiWriteQueue.shift()!;
+                        const temporary = path.join(this.apiPageDir, `${job.file}.pending-${job.version}`);
+                        const final = path.join(this.apiPageDir, job.file);
+                        const current = () =>
+                            job.epoch === this.apiWriteEpoch && this.apiWriteVersions.get(job.key) === job.version;
+                        try {
+                            if (!current()) continue;
+                            await fs.promises.writeFile(temporary, job.bytes);
+                            const captured = new Date(job.savedAt);
+                            await fs.promises.utimes(temporary, captured, captured);
+                            if (!current()) continue;
+                            await fs.promises.rename(temporary, final);
+                            if (!current()) {
+                                await fs.promises.unlink(final).catch(() => undefined);
+                                continue;
+                            }
+                            this.apiVolatileFiles.delete(job.file);
+                            this.apiIndex.set(job.key, job.file);
+                            this.apiDiskIndex.set(job.key, job.file);
+                            this.apiIndexDirty = true;
+                        } catch (error) {
+                            if (current()) this.logError(`api persist ${(error as Error).message}`);
+                        } finally {
+                            await fs.promises.unlink(temporary).catch(() => undefined);
+                            this.apiWriteBytes -= job.bytes.byteLength;
+                            if (this.apiWriteVersions.get(job.key) === job.version)
+                                this.apiWriteVersions.delete(job.key);
+                        }
+                    }
+                    if (this.apiIndexDirty) {
+                        this.apiIndexDirty = false;
+                        const epoch = this.apiWriteEpoch;
+                        const temporary = this.apiIndexFile + '.pending';
+                        try {
+                            await fs.promises.writeFile(
+                                temporary,
+                                JSON.stringify(Object.fromEntries(this.apiDiskIndex), null, 1),
+                            );
+                            if (epoch !== this.apiWriteEpoch) {
+                                this.apiIndexDirty = true;
+                                continue;
+                            }
+                            await fs.promises.rename(temporary, this.apiIndexFile);
+                            if (epoch !== this.apiWriteEpoch) this.apiIndexDirty = true;
+                        } catch (error) {
+                            this.apiIndexDirty = true;
+                            this.logError(`api index persist ${(error as Error).message}`);
+                            break;
+                        } finally {
+                            await fs.promises.unlink(temporary).catch(() => undefined);
+                        }
+                    }
+                }
+            })
+            .finally(() => {
+                this.apiWriteTask = null;
+                if (this.apiWriteQueue.length) this.startApiWrites();
+            });
     }
 
     /**
@@ -844,7 +1127,6 @@ export class CacheService {
                     url?: string;
                 };
                 if (!info?.url) {
-                    this.logError(`hls payload dump ${urn}: ${JSON.stringify(info).slice(0, 400)}`);
                     throw new Error('not an hls payload');
                 }
                 if (token?.cancelled) throw new Error(PREFETCH_CANCELLED);
@@ -863,7 +1145,7 @@ export class CacheService {
                 for (const rawLine of lines) {
                     if (token?.cancelled) throw new Error(PREFETCH_CANCELLED);
                     const line = rawLine.trim();
-                    // fMP4 init segment hides inside the EXT-X-MAP tag — download and rewrite it too,
+                    // fMP4 init segment hides inside the EXT-X-MAP tag � download and rewrite it too,
                     // otherwise the player fetches the original signed URL which expires -> endless buffering
                     const mapMatch = rawLine.match(/#EXT-X-MAP:URI="([^"]+)"/);
                     if (mapMatch) {
@@ -961,16 +1243,46 @@ export class CacheService {
         })();
     }
 
-    private fetchArtAsync(url: string) {
+    /** One public cover download serves every waiting browser image request. */
+    private fetchArtAsync(url: string, session?: Session): Promise<string | null> {
         const rel = artRelPath(url);
-        if (this.pendingArt.has(rel)) return;
-        this.pendingArt.add(rel);
-        (async () => {
+        const existing = this.pendingArt.get(rel);
+        if (existing) return existing;
+        const download = (async (): Promise<string | null> => {
             try {
-                const buffer = await httpGetBuffer(url);
-                if (buffer.length < 100 || buffer.length > 12 * 1024 * 1024) return;
+                let buffer: Buffer;
+                if (session) {
+                    const response = await session.fetch(url, {
+                        bypassCustomProtocolHandlers: true,
+                        credentials: 'omit',
+                        signal: AbortSignal.timeout(30_000),
+                    });
+                    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+                    const reader = response.body?.getReader();
+                    if (!reader) throw new Error('empty artwork response');
+                    const chunks: Uint8Array[] = [];
+                    let bytes = 0;
+                    try {
+                        while (true) {
+                            const chunk = await reader.read();
+                            if (chunk.done) break;
+                            bytes += chunk.value.byteLength;
+                            if (bytes > 12 * 1024 * 1024) {
+                                void reader.cancel().catch(() => undefined);
+                                throw new Error('artwork too large');
+                            }
+                            chunks.push(chunk.value);
+                        }
+                    } finally {
+                        reader.releaseLock();
+                    }
+                    buffer = Buffer.concat(chunks);
+                } else {
+                    buffer = await httpGetBuffer(url);
+                }
+                if (buffer.length < 100 || buffer.length > 12 * 1024 * 1024) throw new Error('invalid artwork size');
                 if (!looksLikeImage(buffer)) throw new Error(`not an image (${buffer.length}b)`);
-                writeArtAtomic(this.artDir, rel, buffer);
+                const abs = writeArtAtomic(this.artDir, rel, buffer);
                 this.artIndex.set(artHash(url), {
                     file: rel,
                     bytes: buffer.length,
@@ -981,12 +1293,17 @@ export class CacheService {
                 this.stats.artFetched++;
                 this.statsDirty = true;
                 this.scheduleEviction();
+                return abs;
             } catch (error) {
                 this.logError(`art ${(error as Error).message} <- ${url.slice(0, 100)}`);
+                return null;
             } finally {
                 this.pendingArt.delete(rel);
+                this.artSources.delete(rel);
             }
         })();
+        this.pendingArt.set(rel, download);
+        return download;
     }
 
     private markPlayed(urn: string) {
@@ -998,7 +1315,6 @@ export class CacheService {
             entry.plays += 1;
         } else {
             this.played[urn] = { first: now, last: now, plays: 1 };
-            console.log(`[cache] new played track: ${urn}`);
         }
         if (this.playedSaveTimer) clearTimeout(this.playedSaveTimer);
         this.playedSaveTimer = setTimeout(() => {
@@ -1014,6 +1330,7 @@ export class CacheService {
 
     /** Called on quit to persist pending state. */
     flush() {
+        this.stopMaintenance();
         if (this.statsTimer) clearInterval(this.statsTimer);
         if (this.playedSaveTimer) clearTimeout(this.playedSaveTimer);
         if (this.playedUrlsSaveTimer) clearTimeout(this.playedUrlsSaveTimer);
@@ -1036,7 +1353,7 @@ export class CacheService {
      * Disk path of a cached artwork URL, or null.
      * Probes the sharded sha256 path first; a pre-sharding flat file is
      * migrated (renamed) into its shard in place, or served from the old
-     * location when the rename cannot happen. Pure sync fs probes — no JSON
+     * location when the rename cannot happen. Pure sync fs probes � no JSON
      * reads/writes on this path, so it never blocks the renderer.
      */
     private resolveArt(url: string): string | null {
@@ -1097,23 +1414,24 @@ export class CacheService {
         return [...byUrn.values()].sort((a, b) => b.savedAt - a.savedAt).slice(0, limit);
     }
 
-    /** Urn of the most recently requested media stream — the "current" track. */
+    /** Urn of the most recently requested media stream � the "current" track. */
     getLastPlayedUrn(): string | null {
         return this.lastPlayedUrn;
     }
 
     /** Remembers the client_id seen on api-v2 requests (needed for playlist export/import). */
     private noteClientId(clientId: string | null): void {
-        if (!clientId || clientId === this.store.get('lastClientId', '')) return;
+        if (!clientId || clientId === this.clientId) return;
         this.store.set('lastClientId', clientId);
+        this.clientId = clientId;
     }
 
     /** Last client_id observed on live api-v2 traffic. */
     getClientId(): string {
-        return String(this.store.get('lastClientId', '') ?? '');
+        return this.clientId;
     }
 
-    /** The SoundCloud web app sends OAuth headers on api-v2 calls — remember for export/import. */
+    /** The SoundCloud web app sends OAuth headers on api-v2 calls � remember for export/import. */
     noteAuthToken(header: string): void {
         const value = String(header ?? '').trim();
         if (!value.startsWith('OAuth ') || value.length > 200) return;
@@ -1141,7 +1459,7 @@ export class CacheService {
         return String(this.store.get('lastOauthCookie', '') ?? '');
     }
 
-    /** Drops the captured oauth header (after a 401 — next api call re-captures a fresh one). */
+    /** Drops the captured oauth header (after a 401 � next api call re-captures a fresh one). */
     clearAuthToken(): void {
         try {
             this.store.delete('lastAuthToken');
@@ -1166,7 +1484,7 @@ export class CacheService {
         let apiCount = 0;
         artCount = countFiles(this.artDir);
         try {
-            apiCount = fs.readdirSync(this.apiDir).filter((f) => f.endsWith('.json')).length;
+            apiCount = fs.readdirSync(this.apiPageDir).filter((f) => f.endsWith('.json')).length;
         } catch {}
         return {
             entries: entries.slice(0, 200),
@@ -1351,8 +1669,40 @@ export class CacheService {
 `;
     }
 
+    /** Invalidate only this account's API data before logout or a confirmed identity change. */
+    invalidateApiSession(): void {
+        const files = new Set([...this.apiIndex.values(), ...this.apiDiskIndex.values(), ...this.apiMemory.keys()]);
+        // Account-only folders can also contain unindexed bodies left by an interrupted shutdown.
+        if (this.apiNamespace) {
+            try {
+                for (const file of fs.readdirSync(this.apiPageDir)) files.add(file);
+            } catch {}
+        }
+        this.apiWriteEpoch++;
+        this.apiDiskIndex.clear();
+        this.apiVolatileFiles.clear();
+        this.apiIndexDirty = true;
+        this.apiIndex.clear();
+        this.apiMemoryEpoch++;
+        this.apiMemory.clear();
+        this.apiMemoryBytes = 0;
+        for (const file of files) {
+            if (path.basename(file) !== file) continue;
+            try {
+                fs.rmSync(path.join(this.apiPageDir, file), { force: true });
+            } catch (error) {
+                this.logError(`api session clear ${(error as Error).message}`);
+            }
+        }
+        this.saveApiIndex();
+    }
+
     /** Wipes every cached byte (audio, hls, art, api pages) and resets the indexes. History (played) stays. */
     clearAll(): void {
+        this.maintenanceClearEpoch++;
+        this.maintenanceEpoch++;
+        if (this.maintenanceTimer) clearTimeout(this.maintenanceTimer);
+        this.maintenanceTimer = null;
         const wipe = (dir: string) => {
             try {
                 for (const entry of fs.readdirSync(dir)) {
@@ -1367,7 +1717,7 @@ export class CacheService {
         wipe(this.apiDir);
         wipe(this.hlsDir);
         this.audioIndex.clear();
-        this.apiIndex.clear();
+        this.invalidateApiSession();
         this.hlsIndex.clear();
         this.artIndex.clear();
         this.saveAudioIndex();
@@ -1423,15 +1773,31 @@ export class CacheService {
      */
     /** Clamped cacheMaxMB setting (50..51200), normalized back into the store. */
     private resolveLimitMb(): number {
-        const parsed = parseInt(String(this.store.get('cacheMaxMB', DEFAULT_CACHE_MAX_MB)), 10);
-        const limitMb = Number.isFinite(parsed) ? Math.min(51200, Math.max(50, parsed)) : DEFAULT_CACHE_MAX_MB;
-        if (String(this.store.get('cacheMaxMB', DEFAULT_CACHE_MAX_MB)) !== String(limitMb)) {
-            this.store.set('cacheMaxMB', limitMb);
-        }
-        return limitMb;
+        return this.cacheSettings.maxMB;
+    }
+
+    /** Reload only non-auth cache preferences after a settings change/import. */
+    refreshSettings(): void {
+        const get = readPreferences(this.store);
+        const rawMax = get('cacheMaxMB', DEFAULT_CACHE_MAX_MB);
+        const parsedMax = parseInt(String(rawMax), 10);
+        const maxMB = Number.isFinite(parsedMax) ? Math.min(51200, Math.max(50, parsedMax)) : DEFAULT_CACHE_MAX_MB;
+        const parsedTtl = parseInt(String(get('cacheApiTtl', 60)), 10);
+        this.cacheSettings = {
+            audio: !!get('cacheAudioEnabled', true),
+            art: !!get('cacheArtEnabled', true),
+            pages: get('cachePagesEnabled', true) !== false,
+            apiTtl: Number.isFinite(parsedTtl) ? Math.min(10080, Math.max(5, parsedTtl)) : 60,
+            maxMB,
+        };
+        if (String(rawMax) !== String(maxMB)) this.store.set('cacheMaxMB', maxMB);
     }
 
     enforceLimit(): void {
+        if (this.options.deferMaintenance) {
+            this.startMaintenance(false);
+            return;
+        }
         const limit = this.resolveLimitMb() * 1024 * 1024;
         const graceThreshold = Date.now() - EVICT_GRACE_MS;
         let dirtyAudio = false;
@@ -1540,24 +1906,239 @@ export class CacheService {
 
         candidates.sort((a, b) => a.lastUsed - b.lastUsed);
         const target = Math.floor(limit * 0.9);
-        let removed = 0;
-        let freed = 0;
         for (const candidate of candidates) {
             if (total <= target) break;
             candidate.remove();
             total -= candidate.bytes;
-            removed++;
-            freed += candidate.bytes;
         }
-        if (removed > 0) {
-            console.log(`[cache] evicted ${removed} items, freed ${(freed / 1048576).toFixed(1)} MB`);
-        }
+
         if (dirtyAudio) this.saveAudioIndex();
         if (dirtyHls) this.saveHlsIndex();
         if (dirtyArt) this.scheduleArtIndexSave();
     }
 
-    /** Last track info seen by the audio monitor — for quick diagnosis. */
+    /** Await active maintenance after flush() stops new jobs during normal shutdown. */
+    async flushMaintenance(): Promise<void> {
+        while (this.maintenanceTask) await this.maintenanceTask;
+    }
+
+    stopMaintenance(): void {
+        this.maintenanceStopped = true;
+        this.maintenanceEpoch++;
+        this.maintenanceRepairPending = false;
+        if (this.maintenanceTimer) clearTimeout(this.maintenanceTimer);
+        if (this.evictTimer) clearTimeout(this.evictTimer);
+        this.maintenanceTimer = null;
+        this.evictTimer = null;
+    }
+
+    private startMaintenance(repair: boolean): void {
+        if (this.maintenanceStopped) return;
+        this.maintenanceRepairPending ||= repair;
+        if (this.maintenanceTask) return;
+        repair = this.maintenanceRepairPending;
+        this.maintenanceRepairPending = false;
+        const epoch = this.maintenanceEpoch;
+        this.maintenanceTask = this.maintainAsync(epoch, repair)
+            .catch((error) => {
+                if (!this.maintenanceStopped) this.logError(`maintenance ${(error as Error).message}`);
+            })
+            .finally(() => {
+                this.maintenanceTask = null;
+                if (this.maintenanceRepairPending && !this.maintenanceStopped) this.startMaintenance(true);
+            });
+    }
+
+    private async maintainAsync(epoch: number, repair: boolean): Promise<void> {
+        const clearEpoch = this.maintenanceClearEpoch;
+        const alive = () => epoch === this.maintenanceEpoch && !this.maintenanceStopped;
+        const safe = (root: string, child: string) => {
+            const resolved = path.resolve(root, child);
+            return resolved.startsWith(path.resolve(root) + path.sep) ? resolved : null;
+        };
+        const stat = async (file: string) => {
+            try {
+                return await fs.promises.stat(file);
+            } catch {
+                return null;
+            }
+        };
+        const files = async (root: string): Promise<{ file: string; bytes: number; mtime: number }[]> => {
+            const result: { file: string; bytes: number; mtime: number }[] = [];
+            const walk = async (dir: string): Promise<void> => {
+                if (!alive()) return;
+                let entries: fs.Dirent[];
+                try {
+                    entries = await fs.promises.readdir(dir, { withFileTypes: true });
+                } catch {
+                    return;
+                }
+                for (const entry of entries) {
+                    if (!alive()) return;
+                    const file = safe(root, path.relative(root, path.join(dir, entry.name)));
+                    if (!file || entry.name.includes('.gc-')) continue;
+                    if (entry.isDirectory()) await walk(file);
+                    else if (entry.isFile()) {
+                        const info = await stat(file);
+                        if (info) result.push({ file, bytes: info.size, mtime: info.mtimeMs });
+                    }
+                }
+            };
+            await walk(root);
+            return result;
+        };
+        const remove = async (file: string, current: () => boolean): Promise<boolean> => {
+            if (!alive() || !current()) return false;
+            const quarantine = file + `.gc-${process.pid}-${epoch}`;
+            try {
+                await fs.promises.rename(file, quarantine);
+                if (!alive() || !current()) {
+                    if (clearEpoch !== this.maintenanceClearEpoch) {
+                        await fs.promises.rm(quarantine, { recursive: true, force: true });
+                        return false;
+                    }
+                    if (!(await stat(file))) await fs.promises.rename(quarantine, file).catch(() => undefined);
+                    else await fs.promises.rm(quarantine, { recursive: true, force: true });
+                    return false;
+                }
+                await fs.promises.rm(quarantine, { recursive: true, force: true });
+                return alive() && current();
+            } catch {
+                return false;
+            }
+        };
+        let dirtyAudio = false;
+        let dirtyHls = false;
+        let dirtyArt = false;
+        if (repair)
+            for (const [urn, entry] of [...this.hlsIndex]) {
+                if (!alive()) return;
+                const touched = entry.lastUsed;
+                const dir = safe(this.hlsDir, hlsFolderName(urn));
+                if (!dir) continue;
+                try {
+                    const text = await fs.promises.readFile(path.join(dir, 'playlist.m3u8'), 'utf8');
+                    const current = () => this.hlsIndex.get(urn) === entry && entry.lastUsed === touched;
+                    if (text.includes('playback.media-streaming') && (await remove(dir, current))) {
+                        this.hlsIndex.delete(urn);
+                        dirtyHls = true;
+                    }
+                } catch {
+                    /* Leave unreadable entries unchanged. */
+                }
+            }
+        if (!alive()) return;
+        const limit = this.resolveLimitMb() * 1048576;
+        const grace = Date.now() - EVICT_GRACE_MS;
+        let total = 0;
+        const candidates: { bytes: number; used: number; remove(): Promise<void> }[] = [];
+        for (const [urn, entry] of [...this.audioIndex]) {
+            if (!alive()) return;
+            const file = safe(this.audioDir, entry.file);
+            if (!file) continue;
+            const info = await stat(file);
+            if (!info) continue;
+            total += info.size;
+            const used = entry.lastUsed ?? entry.savedAt ?? 0;
+            if (used > grace) continue;
+            candidates.push({
+                bytes: info.size,
+                used,
+                remove: async () => {
+                    if (
+                        await remove(
+                            file,
+                            () => this.audioIndex.get(urn) === entry && (entry.lastUsed ?? entry.savedAt ?? 0) === used,
+                        )
+                    ) {
+                        this.audioIndex.delete(urn);
+                        dirtyAudio = true;
+                        total -= info.size;
+                    }
+                },
+            });
+        }
+        for (const [urn, entry] of [...this.hlsIndex]) {
+            if (!alive()) return;
+            const dir = safe(this.hlsDir, hlsFolderName(urn));
+            if (!dir) continue;
+            const bytes = (await files(dir)).reduce((sum, item) => sum + item.bytes, 0);
+            total += bytes;
+            const used = entry.lastUsed ?? entry.savedAt ?? 0;
+            if (used > grace) continue;
+            candidates.push({
+                bytes,
+                used,
+                remove: async () => {
+                    if (
+                        await remove(
+                            dir,
+                            () => this.hlsIndex.get(urn) === entry && (entry.lastUsed ?? entry.savedAt ?? 0) === used,
+                        )
+                    ) {
+                        const api = safe(this.apiDir, entry.file);
+                        if (api && alive()) await fs.promises.rm(api, { force: true }).catch(() => undefined);
+                        if (alive() && this.hlsIndex.get(urn) === entry) {
+                            this.hlsIndex.delete(urn);
+                            dirtyHls = true;
+                            total -= bytes;
+                        }
+                    }
+                },
+            });
+        }
+        for (const item of await files(this.artDir)) {
+            if (!alive()) return;
+            total += item.bytes;
+            const hash = /^([0-9a-f]{64})\.[A-Za-z0-9]{1,12}$/.exec(path.basename(item.file))?.[1];
+            const entry = hash ? this.artIndex.get(hash) : undefined;
+            const used = entry?.lastUsed ?? item.mtime;
+            if (used > grace) continue;
+            candidates.push({
+                bytes: item.bytes,
+                used,
+                remove: async () => {
+                    const current = () =>
+                        hash ? this.artIndex.get(hash) === entry && (entry?.lastUsed ?? item.mtime) === used : true;
+                    if (await remove(item.file, current)) {
+                        if (hash) this.artIndex.delete(hash);
+                        dirtyArt = true;
+                        total -= item.bytes;
+                    }
+                },
+            });
+        }
+        if (total > limit) {
+            candidates.sort((a, b) => a.used - b.used);
+            for (const candidate of candidates) {
+                if (!alive()) return;
+                if (total <= limit * 0.9) break;
+                await candidate.remove();
+            }
+        }
+        const persist = async (file: string, value: () => unknown) => {
+            if (!alive()) return;
+            const text = JSON.stringify(value(), null, 1);
+            const temporary = file + `.gc-${process.pid}-${epoch}`;
+            try {
+                await fs.promises.writeFile(temporary, text);
+                if (alive() && JSON.stringify(value(), null, 1) === text) {
+                    await fs.promises.rename(temporary, file);
+                    if (clearEpoch !== this.maintenanceClearEpoch) {
+                        await fs.promises.writeFile(temporary, JSON.stringify(value(), null, 1));
+                        await fs.promises.rename(temporary, file);
+                    }
+                }
+            } finally {
+                await fs.promises.unlink(temporary).catch(() => undefined);
+            }
+        };
+        if (dirtyAudio) await persist(this.audioIndexFile, () => Object.fromEntries(this.audioIndex));
+        if (dirtyHls) await persist(this.hlsIndexFile, () => Object.fromEntries(this.hlsIndex));
+        if (dirtyArt) await persist(this.artIndexFile, () => Object.fromEntries(this.artIndex));
+    }
+
+    /** Last track info seen by the audio monitor � for quick diagnosis. */
     noteTrackInfo(info: any): void {
         try {
             const debug = {

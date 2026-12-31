@@ -3,9 +3,115 @@ let currentLyrics = null;
 let currentTime = 0;
 let activeLineIndex = -1;
 let autoHideTimers = [];
+let lineElements = [];
+let scrollFrame = 0;
+let scrollTarget = 0;
+let lastScrollFrame = 0;
+let language = 'en';
+let appearance = { trackName: '', artistName: '', duration: 0, artwork: '' };
+let activeBackground = 0;
+let appearanceRevision = 0;
 
 const container = document.getElementById('lyrics-container');
 const closeBtn = document.getElementById('close-btn');
+
+function formatTime(ms) {
+    const seconds = Math.max(0, Math.floor((Number(ms) || 0) / 1000));
+    return Math.floor(seconds / 60) + ':' + String(seconds % 60).padStart(2, '0');
+}
+function updateClock(time) {
+    document.getElementById('lyrics-elapsed').textContent = formatTime(time);
+    document.getElementById('lyrics-duration').textContent =
+        appearance.duration > 0 ? formatTime(appearance.duration) : '--:--';
+    document.getElementById('lyrics-progress-fill').style.transform =
+        'scaleX(' + Math.min(1, Math.max(0, appearance.duration > 0 ? time / appearance.duration : 0)) + ')';
+}
+function appearanceLabels() {
+    document.getElementById('titlebar-title').textContent = language === 'ru' ? 'Текст' : 'Lyrics';
+    closeBtn.title = language === 'ru' ? 'Закрыть' : 'Close';
+    document.getElementById('lyrics-track-name').textContent =
+        appearance.trackName || (language === 'ru' ? 'Текст трека' : 'Track lyrics');
+    document.getElementById('lyrics-track-artist').textContent = appearance.artistName || '';
+}
+window.lyricsAPI.onAppearance?.((value) => {
+    if (!value || typeof value !== 'object') return;
+    const changed = value.trackName !== appearance.trackName || value.artistName !== appearance.artistName;
+    appearance = {
+        trackName: String(value.trackName || ''),
+        artistName: String(value.artistName || ''),
+        duration: Number(value.duration) || 0,
+        artwork: String(value.artwork || ''),
+    };
+    appearanceLabels();
+    if (changed) currentTime = 0;
+    updateClock(currentTime);
+    const ticket = ++appearanceRevision;
+    const image = document.getElementById('lyrics-cover-image');
+    image.hidden = true;
+    if (/^data:image\/(png|jpeg|webp);base64,/i.test(appearance.artwork)) {
+        image.onload = () => {
+            if (ticket === appearanceRevision) image.hidden = false;
+        };
+        image.onerror = () => {
+            if (ticket === appearanceRevision) image.hidden = true;
+        };
+        image.src = appearance.artwork;
+    } else image.removeAttribute('src');
+    const colors = (Array.isArray(value.colors) ? value.colors : []).filter((color) => /^#[0-9a-f]{6}$/i.test(color));
+    if (colors.length >= 2) {
+        const rgb = (hex) => [1, 3, 5].map((i) => parseInt(hex.slice(i, i + 2), 16)).join(',');
+        const layers = document.querySelectorAll('.mood-background');
+        const next = 1 - activeBackground;
+        layers[next].style.background =
+            'radial-gradient(ellipse at 9% 12%,rgba(' +
+            rgb(colors[0]) +
+            ',.38),transparent 58%),radial-gradient(ellipse at 95% 58%,rgba(' +
+            rgb(colors[1]) +
+            ',.3),transparent 62%),#191b25';
+        layers[next].classList.add('visible');
+        layers[activeBackground].classList.remove('visible');
+        activeBackground = next;
+    }
+});
+
+function cancelScrollAnimation() {
+    if (scrollFrame) cancelAnimationFrame(scrollFrame);
+    scrollFrame = 0;
+    lastScrollFrame = 0;
+}
+
+function centerLine(line, immediate) {
+    if (!line.isConnected) return;
+    const root = container.getBoundingClientRect();
+    const rect = line.getBoundingClientRect();
+    scrollTarget = Math.max(
+        0,
+        Math.min(
+            container.scrollHeight - container.clientHeight,
+            container.scrollTop + rect.top - root.top - (container.clientHeight - rect.height) / 2,
+        ),
+    );
+    if (immediate || window.matchMedia('(prefers-reduced-motion: reduce)').matches) {
+        cancelScrollAnimation();
+        container.scrollTop = scrollTarget;
+        return;
+    }
+    if (scrollFrame) return;
+    function frame(time) {
+        const dt = lastScrollFrame ? Math.min(50, time - lastScrollFrame) : 16;
+        lastScrollFrame = time;
+        const difference = scrollTarget - container.scrollTop;
+        if (Math.abs(difference) < 0.5) {
+            container.scrollTop = scrollTarget;
+            scrollFrame = 0;
+            lastScrollFrame = 0;
+            return;
+        }
+        container.scrollTop += difference * (1 - Math.exp(-dt / 90));
+        scrollFrame = requestAnimationFrame(frame);
+    }
+    scrollFrame = requestAnimationFrame(frame);
+}
 
 // Close button
 closeBtn.addEventListener('click', () => {
@@ -40,6 +146,9 @@ function scheduleAutoHide(delayMs) {
 
 // Render lyrics (synced LRC, or a plain Genius text when synced === false)
 function renderLyrics(lyrics) {
+    cancelScrollAnimation();
+    lineElements = [];
+    document.body.classList.toggle('has-synced', Boolean(lyrics?.lines?.length && lyrics.synced));
     if (!lyrics || !lyrics.lines || lyrics.lines.length === 0) {
         container.innerHTML = `
             <div class="no-lyrics">
@@ -68,6 +177,7 @@ function renderLyrics(lyrics) {
         `,
             )
             .join('');
+    lineElements = [...container.querySelectorAll('.lyric-line')];
 
     if (!plain) {
         updateActiveLine(currentTime);
@@ -77,6 +187,7 @@ function renderLyrics(lyrics) {
 // Update active line based on current time
 function updateActiveLine(time) {
     currentTime = time;
+    updateClock(time);
 
     if (!currentLyrics || !currentLyrics.lines) {
         return;
@@ -101,26 +212,34 @@ function updateActiveLine(time) {
         return;
     }
 
+    const previous = activeLineIndex;
+    if (previous >= 0) lineElements[previous]?.classList.remove('active');
     activeLineIndex = newActiveIndex;
-
-    // Update classes
-    const lines = container.querySelectorAll('.lyric-line');
-    lines.forEach((line, index) => {
-        if (index === activeLineIndex) {
-            line.classList.add('active');
-            // Scroll into view
-            line.scrollIntoView({ behavior: 'smooth', block: 'center' });
-        } else {
-            line.classList.remove('active');
-        }
-    });
+    for (const index of new Set([
+        previous - 1,
+        previous,
+        previous + 1,
+        newActiveIndex - 1,
+        newActiveIndex,
+        newActiveIndex + 1,
+    ])) {
+        lineElements[index]?.classList.toggle('near', Math.abs(index - newActiveIndex) === 1);
+    }
+    const line = lineElements[activeLineIndex];
+    if (line) {
+        line.classList.add('active');
+        centerLine(line, previous < 0 || Math.abs(previous - activeLineIndex) > 5);
+    }
 }
 
 // Show loading state
 function showLoading(trackInfo) {
-    const message = trackInfo
-        ? `Searching lyrics for "${trackInfo.track}" by ${trackInfo.artist}...`
-        : 'Loading lyrics...';
+    cancelScrollAnimation();
+    document.body.classList.remove('has-synced');
+    currentLyrics = null;
+    lineElements = [];
+    activeLineIndex = -1;
+    const message = language === 'ru' ? 'Ищем текст…' : 'Searching lyrics…';
 
     container.innerHTML = `
         <div class="loading">
@@ -132,6 +251,8 @@ function showLoading(trackInfo) {
 
 // Render "lyrics not found" (the window fades out on its own afterwards)
 function renderNotFound(info) {
+    cancelScrollAnimation();
+    document.body.classList.remove('has-synced');
     currentLyrics = null;
     const detail = info.trackName ? `${info.trackName}${info.artistName ? ' — ' + info.artistName : ''}` : '';
     container.innerHTML = `
@@ -152,6 +273,8 @@ function escapeHtml(text) {
 
 // Render "maybe it's one of these" LRCLib candidates
 function renderCandidates(payload) {
+    cancelScrollAnimation();
+    document.body.classList.remove('has-synced');
     currentLyrics = null;
     activeLineIndex = -1;
     const title = (payload.messages && payload.messages.title) || 'Maybe:';
@@ -212,9 +335,20 @@ window.lyricsAPI.onTimeUpdate((time) => {
 
 // Appearance settings (font size etc.)
 window.lyricsAPI.onSettings((settings) => {
-    if (settings && settings.fontSize) {
-        document.documentElement.style.setProperty('--lyrics-font-size', settings.fontSize + 'px');
+    if (settings?.language) {
+        language = settings.language === 'ru' ? 'ru' : 'en';
+        document.documentElement.lang = language;
+        appearanceLabels();
     }
+    if (settings && settings.fontSize) {
+        const size = Number(settings.fontSize);
+        if (Number.isFinite(size))
+            document.documentElement.style.setProperty('--lyrics-font-size', Math.min(32, Math.max(12, size)) + 'px');
+        if (activeLineIndex >= 0) centerLine(lineElements[activeLineIndex], true);
+    }
+});
+window.addEventListener('resize', () => {
+    if (currentLyrics?.synced && activeLineIndex >= 0) centerLine(lineElements[activeLineIndex], true);
 });
 
 // Initial state

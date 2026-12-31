@@ -1,3 +1,5 @@
+import { collectNativeLists } from './services/nativeListCheckpoint';
+import { normalizeVisualizationPreferences } from './settings/visualizationControls';
 import {
     app,
     BrowserWindow,
@@ -12,14 +14,14 @@ import {
     type IpcMainEvent,
     type IpcMainInvokeEvent,
 } from 'electron';
-import { ElectronBlocker, fullLists } from '@ghostery/adblocker-electron';
-import { readFileSync, writeFileSync, appendFileSync, existsSync, mkdirSync, copyFileSync } from 'fs';
+import { readPreferences } from './settings/readPreferences';
+import { readFileSync, writeFileSync, existsSync, mkdirSync, copyFileSync } from 'fs';
 import { setupDarwinMenu } from './macos/menu';
 import { NotificationManager } from './notifications/notificationManager';
 import { SettingsManager } from './settings/settingsManager';
+import { visualizationValues, normalizeVisualizationMode } from './settings/visualizationOptions';
 import { ProxyService } from './services/proxyService';
-import { PresenceService } from './services/presenceService';
-import { LastFmService } from './services/lastFmService';
+import { PresenceService, normalizeRpcTemplate } from './services/presenceService';
 import { TranslationService } from './services/translationService';
 import { ThumbarService } from './services/thumbarService';
 import { WebhookService } from './services/webhookService';
@@ -28,8 +30,13 @@ import { ShortcutService } from './services/shortcutService';
 import { PluginService } from './services/pluginService';
 import { audioMonitorScript } from './services/audioMonitorService';
 import { showHomepageConfirmDialog, updateDialogBounds } from './settings/confirmPopup';
-import { CacheService, trackPermalinkPath } from './services/cacheService';
+import { CacheService, trackPermalinkPath, apiCacheKey } from './services/cacheService';
+import { NativePageSnapshots } from './services/nativePageSnapshots';
+import { shouldPrepareSnapshot } from './services/snapshotRoute';
 import { PrefetchService } from './services/prefetchService';
+import { lyricsPalette } from './lyrics/lyricsPalette';
+import { PageResumeService, normalizePageUrl } from './services/pageResumeService';
+import { pageResumeScript } from './services/pageResumeScript';
 import { LanServerService } from './services/lanServerService';
 import { LyricsWindowManager } from './lyrics/lyricsWindowManager';
 import * as enTranslations from './i18n/en.json';
@@ -37,9 +44,9 @@ import type { TrackInfo } from './types';
 import { validateTrackUpdatePayload } from './validation';
 import path = require('path');
 import { platform } from 'os';
+import { createHash } from 'crypto';
 
 const Store = require('electron-store');
-const { autoUpdater } = require('electron-updater');
 const windowStateManager = require('electron-window-state');
 
 // Writing logs into a dead stdout pipe (e.g. the parent console closed) must
@@ -50,17 +57,8 @@ for (const stream of [process.stdout, process.stderr]) {
     });
 }
 
-// Last-resort crash forensics: uncaught errors get written next to the user data.
-function logFatal(kind: string, err: unknown) {
-    try {
-        appendFileSync(
-            path.join(app.getPath('userData'), 'crash.log'),
-            `[${new Date().toISOString()}] ${kind}: ${String((err as Error)?.stack ?? err)}\n`,
-        );
-    } catch {}
-}
-process.on('uncaughtException', (err) => logFatal('uncaughtException', err));
-process.on('unhandledRejection', (reason) => logFatal('unhandledRejection', reason));
+process.on('uncaughtException', (err) => console.error('Uncaught exception:', err));
+process.on('unhandledRejection', (reason) => console.error('Unhandled rejection:', reason));
 
 // === Portable mode: keep every bit of app data next to the executable ===
 // 1) electron-builder's portable stub sets PORTABLE_EXECUTABLE_DIR
@@ -112,10 +110,6 @@ const store = new Store({
         proxyHost: '',
         proxyPort: '',
         proxyData: { user: '', password: '' },
-        lastFmEnabled: false,
-        lastFmApiKey: '',
-        lastFmSecret: '',
-        lastFmSessionKey: '',
         webhookEnabled: false,
         webhookUrl: '',
         webhookTriggerPercentage: 50,
@@ -123,13 +117,11 @@ const store = new Store({
         displaySCSmallIcon: false,
         discordRichPresence: true,
         displayButtons: false,
-        statusDisplayType: 1,
         theme: 'dark',
         minimizeToTray: false,
         navigationControlsEnabled: false,
         trackParserEnabled: true,
         richPresencePreviewEnabled: false,
-        autoUpdaterEnabled: true,
         hidePromotions: true,
         hideEventsNearYou: true,
         hideArtistUpsells: true,
@@ -140,7 +132,21 @@ const store = new Store({
     encryptionKey: 'soundcloud-rpc-config',
 });
 
-let isDarkTheme = store.get('theme') !== 'light';
+const {
+    theme,
+    appLanguage: savedAppLanguage,
+    displayWhenIdling: initialIdle,
+    displaySCSmallIcon: initialIcon,
+} = store.store;
+for (const key of ['rpcDetailsTemplate', 'rpcStateTemplate']) {
+    const saved = store.get(key, '');
+    const normalized = normalizeRpcTemplate(saved);
+    if (normalized !== saved) store.set(key, normalized);
+}
+let isDarkTheme = theme !== 'light';
+const initialAppLanguage = savedAppLanguage === 'ru' ? 'ru' : 'en';
+if (savedAppLanguage !== initialAppLanguage) store.set('appLanguage', initialAppLanguage);
+let requestLanguage: string = initialAppLanguage;
 
 // Global variables
 let mainWindow: BrowserWindow;
@@ -148,10 +154,35 @@ let notificationManager: NotificationManager;
 let settingsManager: SettingsManager;
 let proxyService: ProxyService;
 let presenceService: PresenceService;
-let lastFmService: LastFmService;
 let webhookService: WebhookService;
 let cacheService: CacheService;
+let nativePageSnapshots: NativePageSnapshots | null = null;
+let snapshotIdentity: number | null = null;
+const snapshotPending = new Map<string, string>();
+let feedAnchor: { token: number; anchors: string[]; expiresAt: number } | null = null;
+let feedAnchorSerial = 0;
+let feedRefreshTimer: ReturnType<typeof setInterval> | null = null;
+const feedAnchorResults = new Map<number, boolean>();
+const snapshotStatus: Record<string, unknown> = { state: 'waiting-for-identity', observed: 0 };
+let snapshotStatusTimer: ReturnType<typeof setTimeout> | null = null;
+function updateSnapshotStatus(patch: Record<string, unknown>): void {
+    Object.assign(snapshotStatus, patch);
+    if (!process.argv.includes('--dev')) return;
+    if (snapshotStatusTimer) return;
+    snapshotStatusTimer = setTimeout(() => {
+        snapshotStatusTimer = null;
+        try {
+            writeFileSync(
+                path.join(app.getPath('userData'), 'snapshot-status.json'),
+                JSON.stringify(snapshotStatus, null, 2),
+            );
+        } catch {}
+    }, 1000);
+}
 let prefetchService: PrefetchService;
+let cachePagesEnabled = store.get('cachePagesEnabled', true) !== false;
+let restorePagePositionEnabled = store.get('restorePagePositionEnabled', true) !== false;
+let pageResumeService: PageResumeService;
 let lanServer: LanServerService;
 let translationService: TranslationService;
 let thumbarService: ThumbarService;
@@ -193,6 +224,27 @@ function applyMacMemoryOptimizations(): void {
 applyMacMemoryOptimizations();
 // header height for header BrowserView
 const HEADER_HEIGHT = 32;
+let visualizerChromeActive = false;
+// Keep the viewport fixed across SPA navigation. Only a settings change can
+// change the titlebar reservation, never a renderer discovering a track.
+let overlayEnabled = false;
+function syncOverlayPreference(mode: unknown, preferences: unknown) {
+    const enabled =
+        normalizeVisualizationMode(mode) !== 'off' &&
+        normalizeVisualizationPreferences(preferences, visualizationValues).fullPage;
+    if (enabled === overlayEnabled) return;
+    overlayEnabled = enabled;
+    if (!enabled) setVisualizerChromeActive(false);
+    adjustContentViews();
+}
+
+function setVisualizerChromeActive(active: boolean): void {
+    if (visualizerChromeActive === active) return;
+    visualizerChromeActive = active;
+    if (headerView && !headerView.webContents.isDestroyed()) {
+        headerView.webContents.send('visualizer-chrome-state', active);
+    }
+}
 // macOS check
 const isMas = process.mas === true;
 
@@ -222,48 +274,8 @@ Object.defineProperty(app, 'isQuitting', {
 });
 
 // display settings
-let displayWhenIdling = store.get('displayWhenIdling') as boolean;
-let displaySCSmallIcon = store.get('displaySCSmallIcon') as boolean;
-
-// Update handling
-function setupUpdater() {
-    if (isPortable) {
-        console.log('Portable build detected, auto-updater disabled');
-        return;
-    }
-
-    if (!store.get('autoUpdaterEnabled', true)) {
-        console.log('Auto-updater disabled by user setting');
-        return;
-    }
-
-    // updater only works from the appimage on linux
-    if (process.platform === 'linux' && !process.env.APPIMAGE) {
-        console.log('Not running from AppImage, skipping auto-updater');
-        return;
-    }
-
-    autoUpdater.autoDownload = true;
-    autoUpdater.autoInstallOnAppQuit = true;
-
-    autoUpdater.on('update-available', () => {
-        queueToastNotification('Update Available');
-    });
-
-    autoUpdater.on('update-downloaded', () => {
-        queueToastNotification('Update Completed');
-    });
-
-    // no error listener => EventEmitter would throw on the 'error' event
-    autoUpdater.on('error', (error: Error) => {
-        // --dir/dev builds have no app-update.yml: expected, don't spam the log
-        if (String(error?.message ?? '').includes('app-update.yml')) return;
-        console.warn('Auto-updater check failed (non-fatal):', error?.message ?? error);
-    });
-
-    // --dir/dev builds have no app-update.yml: the check rejects, swallow it quietly
-    Promise.resolve(autoUpdater.checkForUpdates()).catch(() => undefined);
-}
+let displayWhenIdling = initialIdle as boolean;
+let displaySCSmallIcon = initialIcon as boolean;
 
 // appimages don't install a desktop file, so wayland compositors can't match the window
 // to an icon and you get the generic cog. write one to ~/.local/share on first run
@@ -298,7 +310,6 @@ function installDesktopFile() {
         if (existing !== entry) {
             mkdirSync(path.dirname(desktopFilePath), { recursive: true });
             writeFileSync(desktopFilePath, entry);
-            console.log(`Desktop file written to ${desktopFilePath}`);
         }
     } catch (error) {
         console.error('Failed to write desktop file:', error);
@@ -308,13 +319,9 @@ function installDesktopFile() {
 // tray setup
 // Accept-Language follows the manually selected app language
 function acceptLanguageHeader(): string {
-    switch (String(store.get('appLanguage', 'en'))) {
+    switch (requestLanguage) {
         case 'ru':
             return 'ru-RU,ru;q=0.9';
-        case 'es':
-            return 'es-ES,es;q=0.9';
-        case 'pt-BR':
-            return 'pt-BR,pt;q=0.9';
         default:
             return 'en-US,en;q=0.9';
     }
@@ -393,17 +400,6 @@ function setupTray() {
             adjustContentViews();
         }
     });
-}
-
-// update language when retrieved from web page
-async function getLanguage() {
-    if (!contentView) return;
-
-    // Language is always manual. Default: English.
-    if (!store.has('appLanguage')) {
-        store.set('appLanguage', 'en');
-    }
-    translationService.setLanguage(String(store.get('appLanguage', 'en')) as any);
 }
 
 /**
@@ -528,6 +524,7 @@ function adjustContentViews() {
     if (!mainWindow.isVisible() || mainWindow.isMinimized()) return;
 
     const { width, height } = mainWindow.getContentBounds();
+    if (width <= 0 || height <= HEADER_HEIGHT) return;
 
     headerView.setBounds({
         x: 0,
@@ -536,12 +533,17 @@ function adjustContentViews() {
         height: HEADER_HEIGHT,
     });
 
+    const contentTop = overlayEnabled ? 0 : HEADER_HEIGHT;
     contentView.setBounds({
         x: 0,
-        y: HEADER_HEIGHT,
+        y: contentTop,
         width,
-        height: height - HEADER_HEIGHT,
+        height: height - contentTop,
     });
+    contentView.webContents.send(
+        'sc-visualizer:chrome-inset',
+        overlayEnabled ? HEADER_HEIGHT / contentView.webContents.getZoomFactor() : 0,
+    );
 
     updateDialogBounds(mainWindow);
 }
@@ -579,16 +581,26 @@ function setupWindowControls() {
         }
     });
 
-    mainWindow.on('maximize', () => {
+    // BrowserView auto-resize can apply the restored normal-window size after our
+    // maximize handler, leaving its renderer at 1090x653 inside a 1920x1078 window.
+    // Own the geometry and retry after Windows finishes the restore transaction.
+    let restoreSync: ReturnType<typeof setTimeout> | null = null;
+    const syncViews = () => {
         adjustContentViews();
-    });
-
-    mainWindow.on('unmaximize', () => {
-        adjustContentViews();
-    });
-
-    mainWindow.on('resize', () => {
-        adjustContentViews();
+        if (restoreSync) clearTimeout(restoreSync);
+        restoreSync = setTimeout(() => {
+            restoreSync = null;
+            adjustContentViews();
+        }, 80);
+    };
+    mainWindow.on('maximize', syncViews);
+    mainWindow.on('unmaximize', syncViews);
+    mainWindow.on('resize', syncViews);
+    mainWindow.on('show', syncViews);
+    mainWindow.on('restore', syncViews);
+    mainWindow.on('focus', syncViews);
+    mainWindow.once('closed', () => {
+        if (restoreSync) clearTimeout(restoreSync);
     });
 
     ipcMain.on('close-window', () => {
@@ -620,7 +632,7 @@ function setupWindowControls() {
             if (headerView && headerView.webContents) {
                 headerView.webContents.send('refresh-state-changed', true);
             }
-            console.log('Manual refresh triggered - reloading page');
+
             contentView.webContents.reload();
         }
     });
@@ -655,12 +667,10 @@ async function init() {
     // Wait for Widevine CDM to be ready
     try {
         await components.whenReady();
-        console.log('Components ready:', components.status());
     } catch (error) {
         console.error('Failed to initialize components:', error);
     }
 
-    setupUpdater();
     installDesktopFile();
 
     if (process.platform === 'darwin') setupDarwinMenu();
@@ -668,6 +678,31 @@ async function init() {
 
     const windowState = windowStateManager({ defaultWidth: 800, defaultHeight: 800 });
     mainWindow = createBrowserWindow(windowState);
+    // Initialize adblocker once, in parallel with service and renderer setup.
+    const blockerReady = store.get('adBlocker')
+        ? prepareBlocker().catch((error) => {
+              console.error('Failed to initialize adblocker:', error);
+              return null;
+          })
+        : Promise.resolve(null);
+    async function prepareBlocker() {
+        const { ElectronBlocker, fullLists } =
+            require('@ghostery/adblocker-electron') as typeof import('@ghostery/adblocker-electron');
+        return ElectronBlocker.fromLists(
+            fetch,
+            fullLists,
+            { enableCompression: true },
+            {
+                path: 'engine.bin',
+                read: async (...args) => readFileSync(...args),
+                write: async (...args) => writeFileSync(...args),
+            },
+        );
+    }
+    mainWindow.on('closed', () => {
+        // A hidden lyrics window must not keep the Windows app alive after its main window closes.
+        if (process.platform !== 'darwin' && !isQuitting) app.quit();
+    });
 
     windowState.manage(mainWindow);
 
@@ -677,6 +712,9 @@ async function init() {
         if (minimizeToTray && !isQuitting) {
             event.preventDefault();
             mainWindow.hide();
+        } else if (!isQuitting) {
+            event.preventDefault();
+            app.quit();
         }
     });
 
@@ -704,8 +742,12 @@ async function init() {
     });
 
     mainWindow.addBrowserView(headerView);
+    headerView.setBackgroundColor('#00000000');
+    headerView.webContents.on('did-finish-load', () => {
+        headerView?.webContents.send('visualizer-chrome-state', visualizerChromeActive);
+    });
     headerView.setBounds({ x: 0, y: 0, width: mainWindow.getBounds().width, height: 32 });
-    headerView.setAutoResize({ width: true, height: false });
+    headerView.setAutoResize({ width: false, height: false });
     headerView.webContents.loadFile(path.join(__dirname, 'header', 'header.html'));
 
     // get selected account and define partition
@@ -729,6 +771,325 @@ async function init() {
         },
     });
 
+    pageResumeService = new PageResumeService(path.join(app.getPath('userData'), 'page-positions.json'));
+    const lastPages = store.get('lastPageByAccount', {}) as Record<string, string>;
+    const lastRoute =
+        normalizePageUrl(lastPages[currentAccountId]) !== null
+            ? lastPages[currentAccountId]
+            : pageResumeService.latest(currentAccountId)?.href;
+    const startupHref = lastRoute || 'https://soundcloud.com/discover';
+    let startupPosition = restorePagePositionEnabled ? pageResumeService.get(currentAccountId, startupHref) : null;
+    const playbackDirectionPreferences = () => ({
+        direction: store.get('playbackDirection', 'down') === 'up' ? 'up' : 'down',
+        language: translationService.getLanguage(),
+    });
+    ipcMain.handle('playback-direction:preferences', (event) =>
+        validResumeSender(event) ? playbackDirectionPreferences() : null,
+    );
+    ipcMain.handle('playback-direction:set', (event, direction: unknown) => {
+        if (!validResumeSender(event) || !['up', 'down'].includes(String(direction))) return false;
+        store.set('playbackDirection', direction);
+        prefetchService?.onDirectionChanged();
+        contentView.webContents.send('playback-direction:preferences', playbackDirectionPreferences());
+        return true;
+    });
+    ipcMain.handle('page-cache:preferences', (event) =>
+        validResumeSender(event) ? { cachePagesEnabled, restorePagePositionEnabled } : null,
+    );
+    ipcMain.handle('page-resume:startup', (event, href: unknown) => {
+        if (!restorePagePositionEnabled) {
+            startupPosition = null;
+            return null;
+        }
+        if (
+            !validResumeSender(event) ||
+            normalizePageUrl(href) !== normalizePageUrl(startupHref) ||
+            normalizePageUrl(href) !== normalizePageUrl(event.senderFrame?.url)
+        )
+            return null;
+        const saved = startupPosition;
+        startupPosition = null;
+        return saved;
+    });
+    const rememberPage = () => {
+        const href = contentView.webContents.getURL();
+        const route = normalizePageUrl(href);
+        if (!route) return;
+        const previous = store.get('lastPageByAccount', {}) as Record<string, string>;
+        const clean = 'https://soundcloud.com' + route;
+        if (previous[currentAccountId] !== clean)
+            store.set('lastPageByAccount', { ...previous, [currentAccountId]: clean });
+    };
+    contentView.webContents.on('did-navigate', rememberPage);
+    contentView.webContents.on('did-navigate-in-page', rememberPage);
+    const validResumeSender = (event: IpcMainEvent | IpcMainInvokeEvent) =>
+        event.sender === contentView.webContents &&
+        event.senderFrame === contentView.webContents.mainFrame &&
+        normalizePageUrl(event.senderFrame?.url) !== null;
+    ipcMain.on('sc-visualizer:layout', (event, active: unknown) => {
+        if (!validResumeSender(event) || typeof active !== 'boolean') return;
+        setVisualizerChromeActive(active && overlayEnabled);
+    });
+    contentView.webContents.on('did-start-navigation', (details) => {
+        if (details.isMainFrame && !details.isSameDocument) setVisualizerChromeActive(false);
+    });
+    ipcMain.handle('page-resume:get', (event, href: unknown) => {
+        if (!restorePagePositionEnabled) return null;
+        if (!validResumeSender(event) || normalizePageUrl(href) !== normalizePageUrl(event.senderFrame?.url))
+            return null;
+        return pageResumeService.get(currentAccountId, href);
+    });
+    ipcMain.on('page-resume:save', (event, position: unknown) => {
+        if (restorePagePositionEnabled && validResumeSender(event)) pageResumeService.save(currentAccountId, position);
+    });
+    ipcMain.on('sc-cache:api-response', (event, url: string, text: string) => {
+        if (!isQuitting && snapshotIdentity !== 0 && validResumeSender(event))
+            cacheService?.captureApiResponse(url, text);
+    });
+    const preparedNotices = new Set<string>();
+    contentView.webContents.on('dom-ready', () => {
+        preparedNotices.clear();
+    });
+    contentView.webContents.on('did-navigate-in-page', () => {
+        preparedNotices.clear();
+    });
+    ipcMain.handle('sc-snapshot:likes-ready', (event, raw: unknown) => {
+        if (
+            !cachePagesEnabled ||
+            isQuitting ||
+            !validResumeSender(event) ||
+            typeof raw !== 'string' ||
+            raw.length > 16384
+        )
+            return false;
+        try {
+            const endpoint = new URL(raw, 'https://api-v2.soundcloud.com');
+            if (
+                endpoint.pathname === '/users/self/track_likes' &&
+                new URL(event.senderFrame!.url).pathname === '/you/likes' &&
+                snapshotIdentity &&
+                snapshotIdentity > 0
+            ) {
+                endpoint.pathname = '/users/' + snapshotIdentity + '/track_likes';
+            }
+            if (
+                endpoint.origin !== 'https://api-v2.soundcloud.com' ||
+                endpoint.username ||
+                endpoint.password ||
+                !/^\/users\/\d+\/(?:track_likes|likes)$/.test(endpoint.pathname)
+            )
+                return false;
+            return (
+                shouldPrepareSnapshot(event.senderFrame!.url, endpoint.href) &&
+                Boolean(nativePageSnapshots?.hasCompleteForPath(endpoint.href))
+            );
+        } catch {
+            return false;
+        }
+    });
+    ipcMain.handle(
+        'sc-snapshot:feed-ready',
+        (event) =>
+            cachePagesEnabled &&
+            event.sender === contentView.webContents &&
+            Boolean(nativePageSnapshots?.hasPreparedForPath('/stream')),
+    );
+    ipcMain.handle('sc-snapshot:feed-anchor', (event, anchors: unknown) => {
+        if (
+            !cachePagesEnabled ||
+            !validResumeSender(event) ||
+            !nativePageSnapshots?.hasPreparedForPath('/stream') ||
+            !Array.isArray(anchors) ||
+            anchors.length > 20000 ||
+            !anchors.every((id) => typeof id === 'string' && id.length <= 256)
+        )
+            return 0;
+        const token = ++feedAnchorSerial;
+        feedAnchor = { token, anchors, expiresAt: Date.now() + 5000 };
+        feedAnchorResults.set(token, false);
+        while (feedAnchorResults.size > 16) feedAnchorResults.delete(feedAnchorResults.keys().next().value!);
+        return token;
+    });
+    ipcMain.handle('sc-snapshot:feed-result', (event, token: number) => {
+        if (!validResumeSender(event)) return false;
+        const served = feedAnchorResults.get(token) === true;
+        feedAnchorResults.delete(token);
+        return served;
+    });
+    ipcMain.on('sc-snapshot:observe', (event, url: unknown, text: unknown) => {
+        if (
+            !cachePagesEnabled ||
+            isQuitting ||
+            !validResumeSender(event) ||
+            typeof url !== 'string' ||
+            typeof text !== 'string' ||
+            text.length > 8 * 1024 * 1024
+        )
+            return;
+        if (!shouldPrepareSnapshot(event.senderFrame!.url, url)) return;
+        updateSnapshotStatus({ observed: Number(snapshotStatus.observed) + 1, ready: Boolean(nativePageSnapshots) });
+        if (nativePageSnapshots) {
+            nativePageSnapshots.observe(url, text);
+            nativePageSnapshots.queuePage(url);
+            try {
+                const endpoint = new URL(url).pathname;
+                if (!preparedNotices.has(endpoint) && nativePageSnapshots.hasPreparedForPath(endpoint)) {
+                    preparedNotices.add(endpoint);
+                    contentView.webContents.send('sc-snapshot:ready', endpoint);
+                }
+            } catch {}
+        } else if (snapshotPending.size < 8 && text.length < 512 * 1024) snapshotPending.set(url, text);
+    });
+    async function snapshotSessionFingerprint(): Promise<string | null> {
+        const cookies = await contentView.webContents.session.cookies.get({ url: 'https://soundcloud.com' });
+        const sessionCookies = cookies
+            .filter((cookie) => /oauth|refresh|session|auth|token/i.test(cookie.name))
+            .map((cookie) => [cookie.name, cookie.value])
+            .sort((a, b) => a[0].localeCompare(b[0]));
+        const token = cacheService?.getAuthToken() ?? '';
+        if (!token && !sessionCookies.length) return null;
+        return createHash('sha256')
+            .update(JSON.stringify([currentAccountId, token, sessionCookies]))
+            .digest('hex');
+    }
+    function activateSnapshots(id: number): void {
+        if (id === snapshotIdentity && nativePageSnapshots) return;
+        nativePageSnapshots?.stop();
+        feedAnchor = null;
+        feedAnchorResults.clear();
+        const identities = store.get('snapshotIdentityByAccount', {}) as Record<string, number>;
+        if (id > 0 && identities[currentAccountId] !== undefined && identities[currentAccountId] !== id)
+            cacheService?.invalidateApiSession();
+        if (id > 0) store.set('snapshotIdentityByAccount', { ...identities, [currentAccountId]: id });
+        cacheService?.setBypassStoredApi(id === 0);
+        snapshotIdentity = id;
+        updateSnapshotStatus({ state: 'identity-confirmed' });
+        if (!cachePagesEnabled) return;
+        nativePageSnapshots = new NativePageSnapshots({
+            filePath: path.join(
+                app.getPath('userData'),
+                'page-snapshots',
+                `${encodeURIComponent(currentAccountId)}-${id}.json`,
+            ),
+            key: (url) => apiCacheKey(new URL(url)),
+            identityUserId: id,
+            onStatus: (status) => {
+                updateSnapshotStatus({ state: status.phase, pages: status.pages, error: status.error });
+                if (status.phase === 'complete' && status.path && !contentView.webContents.isDestroyed())
+                    contentView.webContents.send('sc-snapshot:ready', status.path);
+            },
+            fetchPage: async (url, signal) => {
+                const endpoint = new URL(url);
+                if (
+                    id === 0 &&
+                    !/^\/(?:users\/\d+\/|tracks\/\d+\/|stream\/users\/\d+|search(?:\/|$)|mixed-selections$)/.test(
+                        endpoint.pathname,
+                    )
+                )
+                    throw new Error('guest public collections only');
+                const clientId = cacheService?.getClientId();
+                if (clientId) endpoint.searchParams.set('client_id', clientId);
+                const authorization = id > 0 ? await getApiAuthHeader() : null;
+                const deadline = AbortSignal.timeout(15_000);
+                const response = await contentView.webContents.session.fetch(endpoint.href, {
+                    credentials: 'omit',
+                    signal: signal ? AbortSignal.any([signal, deadline]) : deadline,
+                    headers: {
+                        ...(authorization ? { Authorization: authorization } : {}),
+                        Accept: 'application/json',
+                        'User-Agent': globalUserAgent,
+                        Origin: 'https://soundcloud.com',
+                        Referer: 'https://soundcloud.com/',
+                    },
+                });
+                if (!response.ok) throw new Error(`snapshot HTTP ${response.status}`);
+                const reader = response.body?.getReader();
+                if (!reader) throw new Error('empty snapshot response');
+                const chunks: Uint8Array[] = [];
+                let bytes = 0;
+                try {
+                    while (true) {
+                        const chunk = await reader.read();
+                        if (chunk.done) break;
+                        bytes += chunk.value.byteLength;
+                        if (bytes > 8 * 1024 * 1024) {
+                            await reader.cancel();
+                            throw new Error('snapshot response too large');
+                        }
+                        chunks.push(chunk.value);
+                    }
+                } finally {
+                    reader.releaseLock();
+                }
+                return JSON.parse(Buffer.concat(chunks).toString('utf8'));
+            },
+        });
+        cacheService?.setSnapshotPageProvider((url) => {
+            if (!cachePagesEnabled) return null;
+            if (
+                id === 0 &&
+                !/^\/(?:users\/\d+\/|tracks\/\d+\/|stream\/users\/\d+|search(?:\/|$)|mixed-selections$)/.test(
+                    new URL(url).pathname,
+                )
+            )
+                return null;
+            let anchored: string | null = null;
+            if (feedAnchor && /^\/stream(?:\/users\/\d+)?$/.test(new URL(url).pathname)) {
+                const pending = feedAnchor;
+                feedAnchor = null;
+                if (Date.now() <= pending.expiresAt)
+                    anchored = nativePageSnapshots?.getFeedPageAfter(url, pending.anchors) ?? null;
+                feedAnchorResults.set(pending.token, anchored !== null);
+            }
+            const page =
+                anchored ?? nativePageSnapshots?.getNativePage(url) ?? nativePageSnapshots?.getPage(url) ?? null;
+            if (/\/track_likes(?:\?|$)/.test(url))
+                updateSnapshotStatus(
+                    page === null
+                        ? { misses: Number(snapshotStatus.misses ?? 0) + 1 }
+                        : { hits: Number(snapshotStatus.hits ?? 0) + 1 },
+                );
+            return page;
+        });
+        const preparedPaths = new Set<string>();
+        for (const [url, text] of snapshotPending) {
+            nativePageSnapshots.observe(url, text);
+            nativePageSnapshots.queuePage(url);
+            try {
+                const endpoint = new URL(url).pathname;
+                if (nativePageSnapshots.hasPreparedForPath(endpoint)) preparedPaths.add(endpoint);
+            } catch {}
+        }
+        snapshotPending.clear();
+        if (!contentView.webContents.isDestroyed())
+            for (const endpoint of preparedPaths) contentView.webContents.send('sc-snapshot:ready', endpoint);
+    }
+    ipcMain.on('sc-snapshot:identity', (event, id: unknown) => {
+        if (isQuitting || !validResumeSender(event) || typeof id !== 'number' || !Number.isSafeInteger(id) || id < 0)
+            return;
+        activateSnapshots(id);
+        if (id === 0) {
+            const bindings = { ...store.get('snapshotSessionBindings', {}) };
+            delete bindings[currentAccountId];
+            store.set('snapshotSessionBindings', bindings);
+            return;
+        }
+        void snapshotSessionFingerprint()
+            .then((fingerprint) => {
+                if (!fingerprint || snapshotIdentity !== id || isQuitting) return;
+                const bindings = store.get('snapshotSessionBindings', {});
+                store.set('snapshotSessionBindings', { ...bindings, [currentAccountId]: { id, fingerprint } });
+            })
+            .catch(() => undefined);
+    });
+    contentView.webContents.on('dom-ready', () => {
+        if (normalizePageUrl(contentView.webContents.getURL()) !== null) {
+            void contentView.webContents
+                .executeJavaScript(pageResumeScript)
+                .catch((error) => console.warn('[page-resume] Could not initialize:', String(error)));
+        }
+    });
+
     mainWindow.addBrowserView(contentView);
     contentView.setBounds({
         x: 0,
@@ -736,13 +1097,13 @@ async function init() {
         width: mainWindow.getBounds().width,
         height: mainWindow.getBounds().height - 32,
     });
-    contentView.setAutoResize({ width: true, height: true });
+    contentView.setAutoResize({ width: false, height: false });
 
     contentView.webContents.setUserAgent(globalUserAgent);
 
     // Initialize services
     translationService = new TranslationService();
-    translationService.setLanguage(String(store.get('appLanguage', 'en')) as any);
+    translationService.setLanguage(initialAppLanguage);
     // tray is built only now: its labels come from the translation service
     setupTray();
     themeService = new ThemeService(store);
@@ -772,6 +1133,36 @@ async function init() {
                 const filePath = cacheService.getArtPath(variant);
                 if (filePath) return nativeImage.createFromPath(filePath);
             }
+            const source = new URL(url);
+            if (
+                source.protocol !== 'https:' ||
+                !/(^|\.)sndcdn\.com$/.test(source.hostname) ||
+                source.username ||
+                source.password ||
+                source.port ||
+                !/^\/(artworks|avatars)-/.test(source.pathname)
+            )
+                return null;
+            const response = await contentView.webContents.session.fetch(source.href, {
+                signal: AbortSignal.timeout(3000),
+            });
+            if (!response.ok || !response.headers.get('content-type')?.startsWith('image/')) return null;
+            const reader = response.body?.getReader();
+            if (!reader) return null;
+            const chunks: Buffer[] = [];
+            let size = 0;
+            while (true) {
+                const part = await reader.read();
+                if (part.done) break;
+                size += part.value.length;
+                if (size > 5 * 1024 * 1024) {
+                    await reader.cancel();
+                    return null;
+                }
+                chunks.push(Buffer.from(part.value));
+            }
+            const image = nativeImage.createFromBuffer(Buffer.concat(chunks));
+            return image.isEmpty() ? null : image;
         } catch {}
         return null;
     });
@@ -783,20 +1174,48 @@ async function init() {
     // account handlers must exist BEFORE the settings panel's data-page finishes loading,
     // otherwise its DOMContentLoaded invoke() hits "No handler registered"
     registerAccountHandlers();
+    ipcMain.on('presence-preview-request', (event) => {
+        if (event.sender !== settingsManager?.getView()?.webContents || !presenceService) return;
+        event.sender.send('presence-preview-update', {
+            ...lastTrackInfo,
+            rpcPreview: presenceService.getPreviewInfo(lastTrackInfo),
+            rpcPlayingPreview: presenceService.getPreviewInfo({ ...lastTrackInfo, isPlaying: true }),
+            rpcPausedPreview: presenceService.getPreviewInfo({ ...lastTrackInfo, isPlaying: false }),
+        });
+    });
     settingsManager = new SettingsManager(mainWindow, store, translationService);
-    proxyService = new ProxyService(mainWindow, store, queueToastNotification);
+    mainWindow.setTopBrowserView(headerView);
+    proxyService = new ProxyService(contentView.webContents.session, store, queueToastNotification);
     presenceService = new PresenceService(store, translationService, (message) => {
         cacheService?.logExternal(message);
     });
-    lastFmService = new LastFmService(contentView, store);
     webhookService = new WebhookService(store);
     shortcutService = new ShortcutService(mainWindow);
     shortcutService.attachToWebContents(contentView.webContents);
     if (platform() === 'win32') thumbarService = new ThumbarService(translationService);
 
     // Persistent caches (audio + artwork + played set)
-    cacheService = new CacheService(store);
-    cacheService.registerProtocol();
+    cacheService = new CacheService(store, currentAccountId, { deferMaintenance: true });
+    cacheService.registerProtocol(contentView.webContents.session);
+
+    lyricsWindowManager.setArtworkResolver(async (rawUrl) => {
+        const variants = [
+            ...new Set([
+                rawUrl.replace(/-(?:large|small|tiny|t\d+x\d+)\.(jpe?g|png|webp)(?=$|\?)/i, '-t500x500.$1'),
+                rawUrl.replace(/-(?:large|small|tiny|t\d+x\d+)\.(jpe?g|png|webp)(?=$|\?)/i, '-t200x200.$1'),
+                rawUrl,
+            ]),
+        ];
+        for (const url of variants) {
+            const file = cacheService.getArtPath(url);
+            if (!file) continue;
+            const image = nativeImage.createFromPath(file);
+            if (image.isEmpty()) continue;
+            const colors = lyricsPalette(image.resize({ width: 24, height: 24 }).toBitmap());
+            return { image: image.resize({ width: 96, height: 96 }).toDataURL(), colors };
+        }
+        return null;
+    });
 
     // Background prefetch of the next track of the current list into that same cache
     prefetchService = new PrefetchService({
@@ -854,7 +1273,6 @@ async function init() {
                 cookies,
             };
             writeFileSync(result.filePath, JSON.stringify(payload, null, 1));
-            console.log(`[session] exported ${cookies.length} cookies -> ${result.filePath}`);
         } catch (error) {
             console.error('[session] export failed:', error);
         }
@@ -873,7 +1291,6 @@ async function init() {
             const data = JSON.parse(readFileSync(result.filePaths[0], 'utf-8'));
             if (!Array.isArray(data.cookies)) return;
             const ses = contentView.webContents.session;
-            let restored = 0;
             for (const c of data.cookies) {
                 try {
                     const domain = String(c.domain ?? 'soundcloud.com').replace(/^\./, '');
@@ -888,12 +1305,11 @@ async function init() {
                         expirationDate: c.expirationDate,
                         sameSite: c.sameSite,
                     } as any);
-                    restored++;
                 } catch {
                     // skip invalid cookie
                 }
             }
-            console.log(`[session] imported ${restored}/${data.cookies.length} cookies, reloading`);
+
             contentView.webContents.loadURL('https://soundcloud.com/discover');
         } catch (error) {
             console.error('[session] import failed:', error);
@@ -955,6 +1371,10 @@ async function init() {
     // === Settings resets ===
     const RESET_KEYS: Record<string, string[]> = {
         rpc: [
+            'rpcHeaderPreset',
+            'rpcHeaderText',
+            'rpcSwapLines',
+            'rpcPauseOrder',
             'rpcHideTitles',
             'rpcDetailsTemplate',
             'rpcStateTemplate',
@@ -966,12 +1386,13 @@ async function init() {
             'displayButtons',
             'displaySCSmallIcon',
             'displayWhenIdling',
-            'statusDisplayType',
             'richPresencePreviewEnabled',
         ],
         cache: [
             'cacheAudioEnabled',
             'cacheArtEnabled',
+            'cachePagesEnabled',
+            'restorePagePositionEnabled',
             'prefetchNextEnabled',
             'playedMarkEnabled',
             'cacheMaxMB',
@@ -997,6 +1418,8 @@ async function init() {
             presenceService.updatePresence(lastTrackInfo as any);
         }
         if (section === 'cache') {
+            updatePageCachePreferences();
+            cacheService?.refreshSettings();
             cacheService?.enforceLimit();
         }
         settingsManager.reloadContent();
@@ -1145,7 +1568,37 @@ async function init() {
 
     // Apply initial settings
     await proxyService.apply();
-    contentView.webContents.loadURL('https://soundcloud.com/discover');
+    try {
+        const binding = store.get('snapshotSessionBindings', {})[currentAccountId];
+        if (
+            binding &&
+            Number.isSafeInteger(binding.id) &&
+            binding.id > 0 &&
+            binding.fingerprint === (await snapshotSessionFingerprint())
+        ) {
+            activateSnapshots(binding.id);
+            updateSnapshotStatus({ state: 'restored-before-navigation' });
+        }
+    } catch {
+        /* An unverified session always uses normal identity confirmation. */
+    }
+    if (snapshotIdentity === null) activateSnapshots(0);
+    if (feedRefreshTimer) clearInterval(feedRefreshTimer);
+    feedRefreshTimer = setInterval(() => {
+        if (
+            isQuitting ||
+            contentView.webContents.isDestroyed() ||
+            !mainWindow.isVisible() ||
+            mainWindow.isMinimized() ||
+            !mainWindow.isFocused()
+        )
+            return;
+        try {
+            if (/^\/(?:feed|stream)\/?$/.test(new URL(contentView.webContents.getURL()).pathname))
+                nativePageSnapshots?.refreshPreparedFeeds();
+        } catch {}
+    }, 60_000);
+    feedRefreshTimer.unref?.();
 
     // Function to update navigation state in header
     function updateNavigationState() {
@@ -1312,43 +1765,40 @@ async function playHls(url, task){
         }
     });
 
-    // Initialize adblocker once
-    if (store.get('adBlocker')) {
+    // Cache the first requests even if the blocker needs to download its lists.
+    const contentSession = contentView.webContents.session;
+    cacheService.hook(contentSession);
+    void blockerReady.then((blocker) => {
+        if (!blocker || contentView.webContents.isDestroyed()) return;
         try {
-            const blocker = await ElectronBlocker.fromLists(
-                fetch,
-                fullLists,
-                { enableCompression: true },
-                {
-                    path: 'engine.bin',
-                    read: async (...args) => readFileSync(...args),
-                    write: async (...args) => writeFileSync(...args),
-                },
-            );
-            blocker.enableBlockingInSession(contentView.webContents.session);
-            // Combined listener: our cache decides on media/artwork,
-            // the adblocker decides on everything else.
-            cacheService.hook(contentView.webContents.session, blocker);
+            blocker.enableBlockingInSession(contentSession);
+            cacheService.hook(contentSession, blocker);
         } catch (error) {
-            console.error('Failed to initialize adblocker:', error);
-            cacheService.hook(contentView.webContents.session);
+            console.error('Failed to install adblocker:', error);
+            cacheService.hook(contentSession);
         }
-    } else {
-        cacheService.hook(contentView.webContents.session);
-    }
+    });
 
     // Track if this is initial load
     let isInitialLoad = true;
 
-    // Setup event handlers
-    contentView.webContents.on('did-finish-load', async () => {
-        await lastFmService.authenticate();
+    // Plugins may depend on window.load, but slow third-party subresources must not
+    // hold up the player, native preferences or the controls.
+    contentView.webContents.on('did-finish-load', () => pluginService?.injectAllContentScripts());
+    contentView.webContents.on('dom-ready', async () => {
+        const get = readPreferences(store);
+        const savedVisualizer = get('visualizerMode', 'off');
+        const visualizer = normalizeVisualizationMode(savedVisualizer);
+        if (visualizer !== savedVisualizer) store.set('visualizerMode', visualizer);
+        const prefs = normalizeVisualizationPreferences(get('visualizerPreferences', {}), visualizationValues);
+        syncOverlayPreference(visualizer, prefs);
+        contentView.webContents.send('sc-visualizer:preferences', prefs);
+        contentView.webContents.send('sc-visualizer:mode', visualizer);
 
         // the cache layer cannot read cookies itself — hand the oauth cookie over on every load
         syncAuthCookie();
 
-        // Get the current language from the page FIRST
-        await getLanguage();
+        translationService.setLanguage(get('appLanguage', 'en') === 'ru' ? 'ru' : 'en');
 
         // Show notification only on first load
         if (isInitialLoad) {
@@ -1363,37 +1813,32 @@ async function playHls(url, task){
         updateNavigationState();
 
         // Initialize navigation controls visibility
-        const navigationEnabled = store.get('navigationControlsEnabled', false);
+        const navigationEnabled = get('navigationControlsEnabled', false);
         if (headerView && headerView.webContents) {
             headerView.webContents.send('navigation-controls-toggle', navigationEnabled);
         }
 
-        // Reinitialize after page load/refresh
-        await reinitializeAfterPageLoad();
+        await initializePlayer(Number(get('uiScale', 1)), Boolean(get('playedMarkEnabled', true)));
     });
 
-    // Reinitialize everything after page load/refresh
-    async function reinitializeAfterPageLoad() {
+    async function initializePlayer(scale: number, markPlayed: boolean) {
         try {
             // Reapply theme to content after page reload
             applyThemeToContent(isDarkTheme);
 
             // Reapply saved UI scale after page reload
-            contentView.webContents.setZoomFactor(store.get('uiScale', 1) as number);
+            contentView.webContents.setZoomFactor(scale);
+            adjustContentViews();
 
             // Inject audio monitoring script
-            await contentView.webContents.executeJavaScript(audioMonitorScript);
+            // WebContents waits for did-finish-load. Target the already parsed document
+            // directly so an unrelated resource cannot stall playback controls.
+            const frame = contentView.webContents.mainFrame;
+            await frame.executeJavaScript(audioMonitorScript);
 
             // "Already heard" badges on tracks in lists
-            if (cacheService && store.get('playedMarkEnabled', true)) {
-                await contentView.webContents
-                    .executeJavaScript(cacheService.getPlayedBadgeScript())
-                    .catch(() => undefined);
-            }
-
-            // Re-inject all enabled plugin content scripts
-            if (pluginService) {
-                pluginService.injectAllContentScripts();
+            if (cacheService && markPlayed) {
+                await frame.executeJavaScript(cacheService.getPlayedBadgeScript()).catch(() => undefined);
             }
 
             if (presenceService) {
@@ -1404,21 +1849,58 @@ async function playHls(url, task){
         }
     }
 
+    function updatePageCachePreferences(): void {
+        const wasEnabled = cachePagesEnabled;
+        cachePagesEnabled = store.get('cachePagesEnabled', true) !== false;
+        restorePagePositionEnabled = store.get('restorePagePositionEnabled', true) !== false;
+        if (wasEnabled !== cachePagesEnabled) {
+            nativePageSnapshots?.stop();
+            nativePageSnapshots = null;
+            snapshotPending.clear();
+            preparedNotices.clear();
+            feedAnchor = null;
+            feedAnchorResults.clear();
+            if (cachePagesEnabled && snapshotIdentity !== null) activateSnapshots(snapshotIdentity);
+        }
+        if (!contentView.webContents.isDestroyed())
+            contentView.webContents.send('page-cache:preferences', { cachePagesEnabled, restorePagePositionEnabled });
+    }
+
     // Register settings related events
     ipcMain.on('setting-changed', async (_event, data) => {
         const key = proxyService.transformKey(data.key);
+        if (key === 'rpcDetailsTemplate' || key === 'rpcStateTemplate') data.value = normalizeRpcTemplate(data.value);
+        if (key === 'visualizerMode') {
+            if (!visualizationValues.includes(data.value) && !['ink', 'chromatic-oil'].includes(data.value)) return;
+            data.value = normalizeVisualizationMode(data.value);
+        }
+        if (key === 'visualizerPreferences')
+            data.value = normalizeVisualizationPreferences(data.value, visualizationValues);
+        if (
+            ['cachePagesEnabled', 'restorePagePositionEnabled'].includes(key) &&
+            (!isTrustedSettingsSender(_event) || typeof data.value !== 'boolean')
+        )
+            return;
         store.set(key, data.value);
+        if (['cachePagesEnabled', 'restorePagePositionEnabled'].includes(key)) updatePageCachePreferences();
+        if (['cacheAudioEnabled', 'cacheArtEnabled', 'cachePagesEnabled', 'cacheMaxMB', 'cacheApiTtl'].includes(key))
+            cacheService?.refreshSettings();
 
-        if (key === 'displayWhenIdling') {
+        if (key === 'visualizerPreferences') {
+            syncOverlayPreference(store.get('visualizerMode', 'off'), data.value);
+            contentView?.webContents.send('sc-visualizer:preferences', data.value);
+        } else if (key === 'visualizerMode') {
+            syncOverlayPreference(data.value, store.get('visualizerPreferences', {}));
+            contentView?.webContents.send('sc-visualizer:mode', data.value);
+        } else if (key === 'displayWhenIdling') {
             displayWhenIdling = data.value;
             presenceService.updateDisplaySettings(displayWhenIdling, displaySCSmallIcon);
         } else if (key === 'displaySCSmallIcon') {
             displaySCSmallIcon = data.value;
             presenceService.updateDisplaySettings(displayWhenIdling, displaySCSmallIcon);
+            await presenceService.updatePresence(lastTrackInfo);
         } else if (key === 'displayButtons') {
             presenceService.updateDisplaySettings(displayWhenIdling, displaySCSmallIcon, data.value);
-        } else if (key === 'statusDisplayType') {
-            presenceService.setStatusDisplayType(data.value as number);
         } else if (key === 'minimizeToTray') {
             // Update tray behavior when setting changes
             if (data.value === false && tray) {
@@ -1440,7 +1922,10 @@ async function playHls(url, task){
                 headerView.webContents.send('navigation-controls-toggle', data.value);
             }
         } else if (key === 'uiScale') {
-            if (contentView) contentView.webContents.setZoomFactor(data.value);
+            if (contentView) {
+                contentView.webContents.setZoomFactor(data.value);
+                adjustContentViews();
+            }
         } else if (key === 'lyricsOpacity' || key === 'lyricsFontSize' || key === 'lyricsAlwaysOnTop') {
             lyricsWindowManager?.applySettings();
         } else if (key === 'lanApiEnabled' || key === 'lanApiPort') {
@@ -1451,8 +1936,9 @@ async function playHls(url, task){
             }
             lanServer?.sync();
         } else if (key === 'appLanguage') {
-            const lang = String(data.value ?? 'en');
+            const lang = data.value === 'ru' ? 'ru' : 'en';
             store.set('appLanguage', lang);
+            requestLanguage = lang;
             applyLanguageToUi(lang);
             // reload the SoundCloud page so Accept-Language kicks in for the site too
             try {
@@ -1487,13 +1973,9 @@ async function playHls(url, task){
                 settingsManager.getView()?.webContents.send('presence-preview-update', {
                     ...lastTrackInfo,
                     rpcPreview: presenceService.getPreviewInfo(lastTrackInfo),
+                    rpcPlayingPreview: presenceService.getPreviewInfo({ ...lastTrackInfo, isPlaying: true }),
+                    rpcPausedPreview: presenceService.getPreviewInfo({ ...lastTrackInfo, isPlaying: false }),
                 });
-            }
-        } else if (key === 'autoUpdaterEnabled') {
-            if (data.value) {
-                setupUpdater();
-            } else {
-                console.log('Auto-updater disabled by user');
             }
         } else if (key === 'customTheme') {
             if (data.value === 'none') {
@@ -1510,13 +1992,7 @@ async function playHls(url, task){
 
     // handle applying all changes
     ipcMain.on('apply-changes', async () => {
-        if (store.get('proxyEnabled')) {
-            await proxyService.apply();
-        }
-
-        if (store.get('lastFmEnabled')) {
-            await lastFmService.authenticate();
-        }
+        await proxyService.apply();
 
         if (store.get('adBlocker')) {
             mainWindow.webContents.reload();
@@ -1565,8 +2041,6 @@ async function playHls(url, task){
                 const accountIndex = accounts.findIndex((a: any) => a.id === currentId);
 
                 if (accountIndex !== -1 && accounts[accountIndex].name !== username) {
-                    console.log(`[Account Manager] Found new username: ${username}. Updating database...`);
-
                     accounts[accountIndex].name = username;
                     store.set('accounts', [...accounts]); // Write to disk
 
@@ -1579,6 +2053,9 @@ async function playHls(url, task){
             // silently ignore if page navigating
         }
     }, 5000);
+
+    // Register the page lifecycle listeners before even a cached navigation can finish.
+    contentView.webContents.loadURL(startupHref);
 }
 
 /** Account manager IPC — registered before the settings panel loads (it invokes get-accounts on open). */
@@ -1608,6 +2085,12 @@ function registerAccountHandlers() {
 
     ipcMain.on('logout-account', async () => {
         const currentId = store.get('currentAccountId', 'default');
+        cacheService?.invalidateApiSession();
+        nativePageSnapshots?.stop();
+        nativePageSnapshots = null;
+        snapshotIdentity = null;
+        snapshotPending.clear();
+        cacheService?.setSnapshotPageProvider(null);
 
         if (contentView) {
             // log out of session
@@ -2173,9 +2656,10 @@ function applyThemeToContent(isDark: boolean) {
     }
 
     // fetch settings for component toggles
-    const hidePromotions = store.get('hidePromotions', true);
-    const hideEventsNearYou = store.get('hideEventsNearYou', true);
-    const hideArtistUpsells = store.get('hideArtistUpsells', true);
+    const get = readPreferences(store);
+    const hidePromotions = get('hidePromotions', true);
+    const hideEventsNearYou = get('hideEventsNearYou', true);
+    const hideArtistUpsells = get('hideArtistUpsells', true);
 
     // /* @target all|content|header|settings */ ... /* @end */
     const sections = (function splitSections(css: string | null) {
@@ -2306,13 +2790,13 @@ function applyThemeToContent(isDark: boolean) {
                         existingCustomStyle.remove();
                     }
                     document.head.appendChild(customStyle);
-                    console.log('Applied custom theme CSS');
+
                 } else {
                     // Remove custom theme if none is selected
                     const existingCustomStyle = document.getElementById('custom-theme-style');
                     if (existingCustomStyle) {
                         existingCustomStyle.remove();
-                        console.log('Removed custom theme CSS');
+
                     }
                 }
             } catch(e) {
@@ -2321,7 +2805,7 @@ function applyThemeToContent(isDark: boolean) {
         })();
     `;
 
-    contentView.webContents.executeJavaScript(themeScript).catch(console.error);
+    contentView.webContents.mainFrame.executeJavaScript(themeScript).catch(console.error);
 
     // inject into header & settings views using specific sections
     const headerCSS = sections.all + (sections.all && sections.header ? '\n' : '') + sections.header || '';
@@ -2338,7 +2822,7 @@ function applyThemeToContent(isDark: boolean) {
                         style.id = id;
                         style.textContent = css;
                         document.head.appendChild(style);
-                        console.log('Applied custom header theme CSS');
+
                     }
                 } catch(e){ console.error('Header theme inject error:', e); }
             })();
@@ -2360,7 +2844,7 @@ function applyThemeToContent(isDark: boolean) {
                         style.id = id;
                         style.textContent = css;
                         document.head.appendChild(style);
-                        console.log('Applied custom settings theme CSS');
+
                     }
                 } catch(e){ console.error('Settings theme inject error:', e); }
             })();
@@ -2384,16 +2868,21 @@ function initializeShortcuts() {
         if (!contentView) return;
         const zoomLevel = contentView.webContents.getZoomLevel();
         contentView.webContents.setZoomLevel(Math.min(zoomLevel + 1, 9));
+        adjustContentViews();
     });
 
     shortcutService.register('zoomOut', 'CommandOrControl+-', 'Zoom Out', () => {
         if (!contentView) return;
         const zoomLevel = contentView.webContents.getZoomLevel();
         contentView.webContents.setZoomLevel(Math.max(zoomLevel - 1, -9));
+        adjustContentViews();
     });
 
     shortcutService.register('zoomReset', 'CommandOrControl+0', 'Reset Zoom', () => {
-        if (contentView) contentView.webContents.setZoomLevel(0);
+        if (contentView) {
+            contentView.webContents.setZoomLevel(0);
+            adjustContentViews();
+        }
     });
 
     shortcutService.register('goBack', 'CommandOrControl+B', 'Go Back', () => {
@@ -2428,8 +2917,6 @@ function initializeShortcuts() {
             contentView.webContents.reload();
         }
     });
-
-    console.log(`Initialized ${shortcutService.count} keyboard shortcuts`);
 }
 
 // app lifecycle handlers
@@ -2447,8 +2934,62 @@ app.on('activate', function () {
     }
 });
 
-app.on('before-quit', () => {
+let apiWritesFlushedOnQuit = false;
+let apiWritesFlushing = false;
+app.on('before-quit', (event) => {
     isQuitting = true;
+    if (feedRefreshTimer) {
+        clearInterval(feedRefreshTimer);
+        feedRefreshTimer = null;
+    }
+    if (cacheService && !apiWritesFlushedOnQuit) {
+        event.preventDefault();
+        if (!apiWritesFlushing) {
+            apiWritesFlushing = true;
+            prefetchService?.stop();
+            cacheService.stopMaintenance();
+            void Promise.all([
+                cacheService.flushApiWrites(),
+                cacheService.flushMaintenance(),
+                (async () => {
+                    if (contentView?.webContents.isDestroyed()) return;
+                    await contentView.webContents.mainFrame.executeJavaScript(
+                        'window.dispatchEvent(new Event("pagehide"));true',
+                    );
+                    if (!cachePagesEnabled || !nativePageSnapshots) return;
+                    const pages = await contentView.webContents.mainFrame.executeJavaScript(
+                        '(' + collectNativeLists.toString() + ')()',
+                    );
+                    if (Array.isArray(pages)) {
+                        const href = contentView.webContents.getURL();
+                        const accepted = pages
+                            .map((page: { url: string; text: string }) => {
+                                const url = new URL(page.url);
+                                if (
+                                    url.pathname === '/undefined' &&
+                                    new URL(href).pathname === '/you/likes' &&
+                                    snapshotIdentity
+                                )
+                                    url.pathname = '/users/' + snapshotIdentity + '/track_likes';
+                                return { ...page, url: url.href };
+                            })
+                            .filter((page: { url: string }) => shouldPrepareSnapshot(href, page.url));
+                        await nativePageSnapshots.checkpoint(accepted);
+                    }
+                })(),
+            ])
+                .catch((error) => {
+                    console.warn('[cache] Could not flush pending API writes:', String(error));
+                })
+                .finally(() => {
+                    apiWritesFlushedOnQuit = true;
+                    app.quit();
+                });
+        }
+        return;
+    }
+    nativePageSnapshots?.stop();
+    pageResumeService?.flush();
     if (shortcutService) {
         shortcutService.destroy();
     }
@@ -2475,7 +3016,7 @@ app.on('will-quit', () => {
 });
 
 // focus window when second instance opened
-app.on('second-instance', () => {
+app.on('second-instance', async () => {
     if (!mainWindow) {
         return;
     }
@@ -2535,11 +3076,7 @@ function setupAudioHandler() {
             return;
         }
 
-        const { data: result, reason } = update;
-
-        if (devMode) {
-            console.debug(`Track update received: ${reason}`);
-        }
+        const { data: result } = update;
 
         lastTrackInfo = result;
 
@@ -2573,12 +3110,13 @@ function setupAudioHandler() {
         if (result.title && result.author && result.duration) {
             const durationMs = parseDurationToMs(result.duration);
             if (durationMs > 0) {
+                lyricsWindowManager.updateAppearance(result.title, result.author, result.artwork ?? '', durationMs);
                 lyricsWindowManager.autoShow(result.title, result.author, durationMs);
             }
         }
 
         // Update lyrics time sync
-        if (lyricsWindowManager.isVisible()) {
+        {
             if (result.elapsed) {
                 const elapsedMs = parseDurationToMs(result.elapsed);
                 lyricsWindowManager.updateTime(elapsedMs);
@@ -2595,15 +3133,6 @@ function setupAudioHandler() {
         // update services on track update
         if (result.title && result.author && result.duration) {
             await Promise.all([
-                lastFmService.updateTrackInfo(
-                    {
-                        title: result.title,
-                        author: result.author,
-                        duration: result.duration,
-                        elapsed: result.elapsed,
-                    },
-                    result.isPlaying,
-                ),
                 webhookService.updateTrackInfo(
                     {
                         title: result.title,
@@ -2626,6 +3155,8 @@ function setupAudioHandler() {
             settingsManager.getView()?.webContents.send('presence-preview-update', {
                 ...result,
                 rpcPreview: presenceService.getPreviewInfo(result),
+                rpcPlayingPreview: presenceService.getPreviewInfo({ ...result, isPlaying: true }),
+                rpcPausedPreview: presenceService.getPreviewInfo({ ...result, isPlaying: false }),
             });
         }
 

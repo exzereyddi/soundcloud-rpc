@@ -1,29 +1,21 @@
 /**
  * @name Track Toast
  * @author soundcloud-rpc mods
- * @version 1.0.0
- * @description Системное уведомление Windows при смене трека
+ * @version 1.1.0
+ * @description Track notifications with artwork, artist and duration
  * @license MIT
  */
-
-let lastTitle = '';
-
+let lastKey = '';
 module.exports = {
-    onEnable() {
-        console.log('Track Toast enabled');
-    },
-
     onDisable() {
-        console.log('Track Toast disabled');
+        lastKey = '';
     },
-
     onTrackChange(track) {
         if (!track || !track.isPlaying || !track.title) return;
-        const title = String(track.title);
-        if (title === lastTitle) return; // same track, skip
-        lastTitle = title;
-        const author = String(track.author || 'Unknown Artist');
-        // real notification + cover art from the local artwork cache
-        notify(title, author, String(track.artwork || ''));
+        const key = String(track.url || track.title + '|' + track.author);
+        if (key === lastKey) return;
+        lastKey = key;
+        const lines = [String(track.author || ''), String(track.duration || '')].filter(Boolean);
+        notify(String(track.title), lines.join(' \u00b7 '), String(track.artwork || ''));
     },
 };

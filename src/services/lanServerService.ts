@@ -1,7 +1,5 @@
 import * as http from 'http';
-import * as crypto from 'crypto';
 import * as fs from 'fs';
-import * as path from 'path';
 
 /**
  * Tiny LAN HTTP server: lets other devices on the network see
@@ -39,9 +37,7 @@ export class LanServerService {
         this.server.on('error', (error) => {
             console.error('[lan]', (error as Error).message);
         });
-        this.server.listen(port, '0.0.0.0', () => {
-            console.log(`[lan] listening on 0.0.0.0:${port}`);
-        });
+        this.server.listen(port, '0.0.0.0', () => {});
     }
 
     stop() {
@@ -124,30 +120,27 @@ export class LanServerService {
 <body><div class="card" id="c">loading...</div>
 <script>
 const S = ${strings};
+function node(tag, className, text) {
+ const el=document.createElement(tag);
+ if(className)el.className=className;
+ if(text!==undefined)el.textContent=String(text);
+ return el;
+}
+function showStatus(text){document.getElementById('c').replaceChildren(node('h1','','SoundCloud'),node('div','a',text));}
 async function tick(){
  try{
   const r = await fetch('/now.json'); const d = await r.json();
   const t = d.track || {};
-  const el = document.getElementById('c');
-  if(!t || !t.title){ el.innerHTML = '<h1>SoundCloud</h1><div class="a">'+S.idle+'</div>'; return; }
-  const art = t.artwork ? '/artwork?url=' + encodeURIComponent(t.artwork.replace('50x50.','t500x500.')) : '';
-  const open = t.url ? '<a class="btn" target="_blank" href="'+t.url+'">'+S.openTrack+'</a>' : '';
-  el.innerHTML = (art?'<img src="'+art+'" onerror="this.remove()">':'') +
-   '<h1>'+S.nowPlaying+'</h1><div class="t">'+(t.title||'')+'</div><div class="a">'+(t.author||'')+'</div>'+
-   '<div>'+(t.isPlaying?'<b>▶ '+S.playing+'</b>':S.paused)+'</div>'+open;
- }catch(e){ document.getElementById('c').innerHTML='<h1>SoundCloud</h1><div class="a">'+S.noConnection+'</div>'; }
+  if(!t.title){ showStatus(S.idle); return; }
+  const children=[];
+  if(t.artwork){const img=node('img');img.src='/artwork?url='+encodeURIComponent(t.artwork.replace('50x50.','t500x500.'));img.onerror=()=>img.remove();children.push(img);}
+  children.push(node('h1','',S.nowPlaying),node('div','t',t.title),node('div','a',t.author||''));
+  const status=node('div');status.append(t.isPlaying?node('b','','\u25b6 '+S.playing):node('span','',S.paused));children.push(status);
+  try{const url=new URL(t.url);if(url.protocol==='https:'){const link=node('a','btn',S.openTrack);link.href=url.href;link.target='_blank';link.rel='noopener noreferrer';children.push(link);}}catch{}
+  document.getElementById('c').replaceChildren(...children);
+ }catch{showStatus(S.noConnection);}
 }
 tick(); setInterval(tick, 5000);
 </script></body></html>`;
     }
-}
-
-export function hashUrl(url: string): string {
-    return crypto.createHash('sha256').update(url).digest('hex');
-}
-
-export function joinSafe(root: string, id: string): string | null {
-    const resolved = path.normalize(path.join(root, id));
-    if (!resolved.startsWith(root)) return null;
-    return resolved;
 }

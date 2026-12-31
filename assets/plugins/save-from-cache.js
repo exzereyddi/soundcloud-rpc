@@ -7,13 +7,9 @@
  */
 
 module.exports = {
-    onEnable() {
-        console.log('Save From Cache enabled');
-    },
+    onEnable() {},
 
-    onDisable() {
-        console.log('Save From Cache disabled');
-    },
+    onDisable() {},
 
     contentScript() {
         return `

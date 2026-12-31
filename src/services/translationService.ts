@@ -1,12 +1,8 @@
 import * as en from '../i18n/en.json';
-import * as pt_BR from '../i18n/pt-BR.json';
-import * as es from '../i18n/es.json';
 import * as ru from '../i18n/ru.json';
 
 const translations = {
     en,
-    'pt-BR': pt_BR,
-    es,
     ru,
 } as const;
 
@@ -17,16 +13,20 @@ type TranslationKeys = keyof typeof en;
 export class TranslationService {
     private currentLang: Lang = 'en';
 
-    constructor(initialLang: Lang = 'en') {
-        this.currentLang = initialLang;
+    constructor(initialLang: string = 'en') {
+        this.setLanguage(initialLang);
     }
 
-    setLanguage(lang: Lang) {
-        this.currentLang = ['en', 'pt-BR', 'es', 'ru'].includes(lang) ? lang : 'en';
+    setLanguage(lang: string) {
+        this.currentLang = lang === 'ru' ? 'ru' : 'en';
     }
 
     getLanguage(): Lang {
         return this.currentLang;
+    }
+
+    getTranslations(): Record<string, string> {
+        return { ...en, ...translations[this.currentLang] };
     }
 
     translate(key: TranslationKeys): string {

@@ -55,9 +55,13 @@ html.theme-light {
     color: var(--header-text);
     -webkit-app-region: drag;
     padding: 0 0px;
-    transition:
-        background-color 0.3s,
-        color 0.3s;
+    transition: color 0.3s;
+}
+
+html.visualizer-fullpage,
+html.visualizer-fullpage body,
+html.visualizer-fullpage .custom-header {
+    background: transparent !important;
 }
 
 .navigation-controls {

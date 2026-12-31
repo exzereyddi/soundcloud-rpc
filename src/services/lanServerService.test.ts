@@ -1,56 +1,65 @@
-import * as crypto from 'crypto';
-import * as os from 'os';
-import * as path from 'path';
-import { describe, expect, it } from 'vitest';
-import { hashUrl, joinSafe } from './lanServerService';
+import * as vm from 'node:vm';
+import { describe, expect, it, vi } from 'vitest';
+import { LanServerService } from './lanServerService';
+import { validateTrackInfo } from '../validation';
 
-describe('hashUrl', () => {
-    it('returns a 64-char lowercase hex sha256 digest', () => {
-        expect(hashUrl('https://i1.sndcdn.com/artworks-x.jpg')).toMatch(/^[0-9a-f]{64}$/);
+describe('LAN widget renders metadata as text', () => {
+    class Node {
+        className = '';
+        textContent = '';
+        href = '';
+        target = '';
+        rel = '';
+        children: Node[] = [];
+        constructor(public tag: string) {}
+        append(...nodes: Node[]) {
+            this.children.push(...nodes);
+        }
+        replaceChildren(...nodes: Node[]) {
+            this.children = nodes;
+        }
+        set innerHTML(_html: string) {
+            throw new Error('untrusted HTML sink used');
+        }
+    }
+    async function render(track: unknown) {
+        const service = new LanServerService(
+            { get: (_key: string, fallback: unknown) => fallback },
+            () => track,
+            () => ({}),
+            () => null,
+        );
+        const root = new Node('div');
+        const context = vm.createContext({
+            URL,
+            encodeURIComponent,
+            document: { createElement: (tag: string) => new Node(tag), getElementById: () => root },
+            fetch: vi.fn(async () => ({ json: async () => ({ track }) })),
+            setInterval: vi.fn(),
+        });
+        const html: string = (service as any).widgetHtml();
+        vm.runInContext(html.match(/<script>([\s\S]*?)<\/script>/)![1], context);
+        await context.tick();
+        return root;
+    }
+    it('keeps literal markup in validated titles and authors out of HTML', async () => {
+        const root = await render(
+            validateTrackInfo({
+                title: '<b>Fixture</b>',
+                author: '<i>Artist</i>',
+                isPlaying: true,
+                url: 'https://soundcloud.com/fixture/track',
+            }),
+        );
+        expect(root.children.find((node) => node.className === 't')?.textContent).toBe('<b>Fixture</b>');
+        expect(root.children.find((node) => node.className === 'a')?.textContent).toBe('<i>Artist</i>');
+        expect(root.children.find((node) => node.tag === 'a')).toMatchObject({
+            href: 'https://soundcloud.com/fixture/track',
+            rel: 'noopener noreferrer',
+        });
     });
-
-    it('is deterministic for the same url', () => {
-        const url = 'https://sndcdn.com/artworks-y.png';
-        expect(hashUrl(url)).toBe(hashUrl(url));
-    });
-
-    it('matches node crypto sha256', () => {
-        const url = 'https://example.com/a.jpg';
-        const expected = crypto.createHash('sha256').update(url).digest('hex');
-        expect(hashUrl(url)).toBe(expected);
-    });
-
-    it('produces different hashes for different urls', () => {
-        expect(hashUrl('https://example.com/a')).not.toBe(hashUrl('https://example.com/b'));
-    });
-});
-
-describe('joinSafe', () => {
-    const root = path.join(os.tmpdir(), 'lan-root');
-
-    it('joins a simple relative id inside root', () => {
-        expect(joinSafe(root, 'abc.mp3')).toBe(path.join(root, 'abc.mp3'));
-    });
-
-    it('joins a nested relative id inside root', () => {
-        expect(joinSafe(root, 'sub/dir/file.json')).toBe(path.join(root, 'sub/dir/file.json'));
-    });
-
-    it('returns null on unix-style path traversal', () => {
-        expect(joinSafe(root, '../x')).toBeNull();
-        expect(joinSafe(root, 'a/../../b')).toBeNull();
-    });
-
-    it('returns null on windows-style path traversal', () => {
-        expect(joinSafe(root, '..\\x')).toBeNull();
-        expect(joinSafe(root, 'a\\..\\..\\b')).toBeNull();
-    });
-
-    it('returns null for root itself', () => {
-        expect(joinSafe(root, '..')).toBeNull();
-    });
-
-    it('accepts ".." segments that stay inside root', () => {
-        expect(joinSafe(root, 'a/../b.txt')).toBe(path.join(root, 'b.txt'));
+    it('does not create an open-track link for an unsafe URL scheme', async () => {
+        const root = await render({ title: 'Fixture', author: 'Artist', url: 'javascript:void(0)' });
+        expect(root.children.some((node) => node.tag === 'a')).toBe(false);
     });
 });

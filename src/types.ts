@@ -27,23 +27,9 @@ export interface TrackInfo {
 }
 
 /**
- * Data required for Last.fm scrobbling
- */
-export interface LastFmTrackData {
-    /** Title of the track */
-    title: string;
-    /** Author/artist of the track */
-    author: string;
-    /** Total duration of the track */
-    duration: string;
-    /** Elapsed playback time (format: "MM:SS" or "H:MM:SS") */
-    elapsed: string;
-}
-
-/**
  * Data sent to webhooks
  */
-export interface WebhookTrackData extends LastFmTrackData {
+export interface WebhookTrackData extends Pick<TrackInfo, 'title' | 'author' | 'duration' | 'elapsed'> {
     /** SoundCloud URL of the track */
     url: string;
     /** URL to the track's artwork image */

@@ -116,6 +116,11 @@ describe('pickNextTrack', () => {
         { path: '/a/two', id: '2' },
         { path: '/a/three', id: '3' },
     ];
+    it('prefetches toward the preceding visible item when playback goes upward', () => {
+        expect(pickNextTrack(items, '/a/two', 'up')).toEqual(items[0]);
+        expect(pickNextTrack(items, '/a/one', 'up')).toBeNull();
+        expect(pickNextTrack([...items, items[0]], '/a/three', 'up')).toEqual(items[1]);
+    });
 
     it('returns the item after the current one', () => {
         expect(pickNextTrack(items, '/a/two')).toEqual({ path: '/a/three', id: '3' });

@@ -72,7 +72,7 @@ export class WebhookService {
         const webhookEnabled = this.store.get('webhookEnabled') as boolean;
         if (!webhookEnabled) return;
 
-        const triggerPercentage = (this.store.get('webhookTriggerPercentage') as number) || 50;
+        const triggerPercentage = (this.store.get('webhookTriggerPercentage') as number | undefined) ?? 50;
         const targetTime = (this.currentWebhookState.duration * triggerPercentage) / 100;
         const totalElapsed = (Date.now() - this.currentWebhookState.startTime) / 1000;
         const playedTime = totalElapsed - this.currentWebhookState.pausedTime;
@@ -88,19 +88,19 @@ export class WebhookService {
     }
 
     private async sendScheduledWebhook(): Promise<void> {
-        if (!this.currentWebhookState || this.currentWebhookState.webhookSent) {
+        const state = this.currentWebhookState;
+        if (!state || state.webhookSent) {
             return;
         }
-
+        // Reserve this exact track before yielding, so a newer track is never marked sent.
+        state.webhookSent = true;
         await this.sendWebhook({
-            artist: this.currentWebhookState.artist,
-            track: this.currentWebhookState.track,
-            duration: this.currentWebhookState.duration,
-            originUrl: this.currentWebhookState.originUrl,
-            trackArt: this.currentWebhookState.trackArt,
+            artist: state.artist,
+            track: state.track,
+            duration: state.duration,
+            originUrl: state.originUrl,
+            trackArt: state.trackArt,
         });
-
-        this.currentWebhookState.webhookSent = true;
     }
 
     private async sendWebhook(trackData: WebhookTrackData): Promise<void> {
@@ -125,8 +125,6 @@ export class WebhookService {
 
             if (!response.ok) {
                 console.error('Webhook failed:', response.status, response.statusText);
-            } else {
-                console.log(`Webhook sent for ${trackData.artist} - ${trackData.track}`);
             }
         } catch (error) {
             console.error('Failed to send webhook:', error);
@@ -151,7 +149,7 @@ export class WebhookService {
             track: normalizedTrack.track,
         };
 
-        const triggerPercentage = (this.store.get('webhookTriggerPercentage') as number) || 50;
+        const triggerPercentage = (this.store.get('webhookTriggerPercentage') as number | undefined) ?? 50;
 
         if (this.currentWebhookState) {
             if (!isPlaying && !this.currentWebhookState.isPaused) {

@@ -39,11 +39,6 @@ export class LRCLibService {
         }
     }
 
-    /** Debug log switch — disabled; empty body keeps call sites for future debugging. */
-    private dbg(_msg: string): void {
-        // logging off
-    }
-
     private getCacheKey(trackName: string, artistName: string, duration: number): string {
         const normalized = `${trackName.toLowerCase()}_${artistName.toLowerCase()}_${Math.floor(duration)}`;
         return crypto.createHash('sha256').update(normalized).digest('hex');
@@ -378,37 +373,28 @@ export class LRCLibService {
         const track = this.sanitizeQueryPart(trackName);
         const query = new URL('https://genius.com/api/search/song');
         query.searchParams.append('q', artist ? `${artist} ${track}` : track);
-        this.dbg(`genius query='${query.searchParams.get('q')}'`);
 
         const searchBody = await this.httpGet(query.toString());
         if (!searchBody) {
-            this.dbg('genius search FAILED (null body)');
             return null;
         }
-        this.dbg(`genius search bytes=${searchBody.length} head=${JSON.stringify(searchBody.slice(0, 120))}`);
 
         let songId: number | null = null;
         try {
             songId = this.pickGeniusSongId(JSON.parse(searchBody), track, artist);
-        } catch (e) {
-            this.dbg(`genius search JSON parse FAILED: ${(e as Error).message}`);
+        } catch {
             return null;
         }
         if (!songId) {
-            this.dbg('genius search: no plausible song in response');
             return null;
         }
-        this.dbg(`genius songId=${songId}`);
 
         const embedBody = await this.httpGet(`https://genius.com/songs/${songId}/embed`);
         if (!embedBody) {
-            this.dbg('genius embed FAILED (null body)');
             return null;
         }
-        this.dbg(`genius embed bytes=${embedBody.length} hasMarker=${embedBody.includes("JSON.parse('")}`);
 
         const text = this.extractGeniusText(embedBody);
-        this.dbg(text ? `genius extract OK lines=${text.split('\n').length}` : 'genius extract NULL');
         return text;
     }
 
@@ -538,7 +524,6 @@ export class LRCLibService {
     public async getLyrics(trackName: string, artistName: string, duration: number): Promise<LyricsResult | null> {
         const cacheKey = this.getCacheKey(trackName, artistName, duration);
         const cachePath = this.getCachePath(cacheKey);
-        this.dbg(`getLyrics '${artistName} - ${trackName}' dur=${duration}ms`);
 
         // Check cache first
         if (fs.existsSync(cachePath)) {
@@ -546,7 +531,6 @@ export class LRCLibService {
                 const cached = fs.readFileSync(cachePath, 'utf-8');
                 if (cached) {
                     const plain = cached.startsWith(GENIUS_MARKER);
-                    this.dbg(`cache HIT (${plain ? 'genius' : 'lrc'} bytes=${cached.length})`);
                     return {
                         lines: plain ? this.parsePlain(cached) : this.parseLRC(cached),
                         source: 'cache',
@@ -573,31 +557,25 @@ export class LRCLibService {
         try {
             for (const attempt of attempts) {
                 lrc = await this.fetchExact(attempt.t, attempt.a, durationSec);
-                this.dbg(`lrclib exact '${attempt.t}' -> ${lrc ? 'FOUND' : 'null'}`);
                 if (lrc) break;
             }
             if (!lrc) {
                 lrc = await this.fetchBySearch(cleaned || trackName, artistName, durationSec);
-                this.dbg(`lrclib search -> ${lrc ? 'FOUND' : 'null'}`);
             }
-        } catch (e) {
+        } catch {
             // Timeout or network error — fall through to the Genius fallback
-            this.dbg(`lrclib chain error: ${(e as Error).message}`);
             lrc = null;
         }
 
         // 2nd fallback: Genius plain text (no timestamps → synced: false)
         if (!lrc) {
-            this.dbg('falling through to Genius...');
             let plain: string | null = null;
             try {
                 plain = await this.fetchGeniusPlain(cleaned || trackName, artistName);
-            } catch (e) {
-                this.dbg(`genius threw: ${(e as Error).message}`);
+            } catch {
                 plain = null;
             }
             if (!plain) {
-                this.dbg('getLyrics -> NULL (nothing found)');
                 return null;
             }
 

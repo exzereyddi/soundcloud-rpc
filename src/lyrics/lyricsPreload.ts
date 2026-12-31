@@ -11,7 +11,10 @@ contextBridge.exposeInMainWorld('lyricsAPI', {
             callback(time);
         });
     },
-    onSettings: (callback: (settings: { fontSize?: number }) => void) => {
+    onAppearance: (callback: (appearance: unknown) => void) => {
+        ipcRenderer.on('lyrics:appearance', (_event, appearance) => callback(appearance));
+    },
+    onSettings: (callback: (settings: { fontSize?: number; language?: string }) => void) => {
         ipcRenderer.on('lyrics:settings', (_event, settings) => {
             callback(settings ?? {});
         });

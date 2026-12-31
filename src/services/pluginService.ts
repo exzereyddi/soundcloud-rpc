@@ -60,7 +60,10 @@ export class PluginService {
 
     /** Hashes of previously bundled plugin versions we are allowed to auto-upgrade. */
     private static readonly KNOWN_OLD_PLUGIN_HASHES: Record<string, string[]> = {
-        'track-toast.js': ['A5319C7A194379612EFAEBD62CC2153508309E77B2CC7D8212F3AA3CF2819F4F'],
+        'track-toast.js': [
+            'DFD790876A7BFD39B271E7807B1860AB265D06C2B08CF756CD29DC88DC107057',
+            'A5319C7A194379612EFAEBD62CC2153508309E77B2CC7D8212F3AA3CF2819F4F',
+        ],
     };
 
     /** Copies bundled example plugins into the user plugins folder on first run. */
@@ -90,7 +93,6 @@ export class PluginService {
                             currentHash !== newHash
                         ) {
                             writeFileSync(dest, newContent);
-                            console.log(`Upgraded bundled plugin to the new version: ${file}`);
                         }
                     } catch {
                         // ignore single plugin upgrade failure
@@ -102,7 +104,6 @@ export class PluginService {
                 if (extname(file).toLowerCase() !== '.js') continue;
                 try {
                     writeFileSync(join(this.pluginsPath, file), readFileSync(join(bundledDir, file), 'utf-8'));
-                    console.log(`Seeded bundled plugin: ${file}`);
                 } catch {
                     // ignore single plugin copy failure
                 }

@@ -2,6 +2,7 @@ import { contextBridge, ipcRenderer, type IpcRendererEvent } from 'electron';
 
 const SEND_CHANNELS = new Set([
     'apply-changes',
+    'presence-preview-request',
     'setting-changed',
     'show-plugin-homepage-dialog',
     'toggle-settings',

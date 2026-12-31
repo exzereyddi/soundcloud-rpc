@@ -19,6 +19,7 @@ const INVOKE_CHANNELS = new Set([
 ]);
 
 const ON_CHANNELS = new Set([
+    'visualizer-chrome-state',
     'navigation-controls-toggle',
     'navigation-state-changed',
     'refresh-state-changed',

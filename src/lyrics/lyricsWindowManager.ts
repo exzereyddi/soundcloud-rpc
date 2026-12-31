@@ -2,6 +2,12 @@ import { BrowserWindow, ipcMain, screen } from 'electron';
 import * as path from 'path';
 import type ElectronStore = require('electron-store');
 import { LRCLibService, type LyricsResult } from './lrcLibService';
+import { DEFAULT_LYRICS_PALETTE } from './lyricsPalette';
+
+export interface LyricsArtwork {
+    image: string;
+    colors: string[];
+}
 
 export class LyricsWindowManager {
     private window: BrowserWindow | null = null;
@@ -10,12 +16,83 @@ export class LyricsWindowManager {
     private currentLyrics: LyricsResult | null = null;
     private updateInterval: NodeJS.Timeout | null = null;
     private currentTrackKey: string = '';
+    private pickVersion = 0;
     private handledTrackKey: string = '';
     private currentTrack: { trackName: string; artistName: string; duration: number } | null = null;
     private lastPayload: unknown = undefined;
     private lastKnownTime: number = 0;
     private lastUpdateTimestamp: number = 0;
     private topmostTimer: NodeJS.Timeout | null = null;
+    private lastTopmostFlag: boolean | null = null;
+    private artworkResolver: ((url: string) => Promise<LyricsArtwork | null>) | null = null;
+    private artworkUrl = '';
+    private appearanceVersion = 0;
+    private artworkPending: number | null = null;
+    private artworkRetryAt = 0;
+    private appearance = {
+        trackName: '',
+        artistName: '',
+        duration: 0,
+        artwork: '',
+        colors: [...DEFAULT_LYRICS_PALETTE],
+    };
+
+    public setArtworkResolver(resolver: (url: string) => Promise<LyricsArtwork | null>): void {
+        this.artworkResolver = resolver;
+    }
+
+    public updateAppearance(trackName: string, artistName: string, artworkUrl: string, duration = 0): void {
+        const changed =
+            trackName !== this.appearance.trackName ||
+            artistName !== this.appearance.artistName ||
+            artworkUrl !== this.artworkUrl;
+        const durationChanged = duration !== this.appearance.duration;
+        if (changed) {
+            this.appearanceVersion++;
+            this.artworkPending = null;
+            this.artworkRetryAt = 0;
+            this.artworkUrl = artworkUrl;
+            this.appearance = { trackName, artistName, duration, artwork: '', colors: [...DEFAULT_LYRICS_PALETTE] };
+        } else this.appearance.duration = duration;
+        if (changed || durationChanged) this.window?.webContents.send('lyrics:appearance', this.appearance);
+        void this.loadArtwork();
+    }
+
+    private async loadArtwork(): Promise<void> {
+        const ticket = this.appearanceVersion;
+        if (
+            !this.window ||
+            !this.artworkResolver ||
+            !this.artworkUrl ||
+            this.appearance.artwork ||
+            this.artworkPending === ticket ||
+            Date.now() < this.artworkRetryAt
+        )
+            return;
+        this.artworkPending = ticket;
+        this.artworkRetryAt = Date.now() + 3000;
+        try {
+            const result = await this.artworkResolver(this.artworkUrl);
+            if (
+                ticket !== this.appearanceVersion ||
+                !result ||
+                result.image.length > 512 * 1024 ||
+                !/^data:image\/(?:png|jpeg|webp);base64,[a-z0-9+/=]+$/i.test(result.image)
+            )
+                return;
+            const colors = result.colors.filter((color) => /^#[0-9a-f]{6}$/i.test(color)).slice(0, 3);
+            this.appearance = {
+                ...this.appearance,
+                artwork: result.image,
+                colors: colors.length === 3 ? colors : [...DEFAULT_LYRICS_PALETTE],
+            };
+            this.window?.webContents.send('lyrics:appearance', this.appearance);
+        } catch {
+            /* Missing cached artwork retains the readable fallback palette. */
+        } finally {
+            if (this.artworkPending === ticket) this.artworkPending = null;
+        }
+    }
 
     constructor(
         userDataPath: string,
@@ -29,11 +106,6 @@ export class LyricsWindowManager {
         this.setupIPC();
     }
 
-    /** Debug log switch — disabled; empty body keeps call sites for future debugging. */
-    private dbg(_msg: string): void {
-        // logging off
-    }
-
     private setupIPC(): void {
         ipcMain.on('lyrics:close', () => {
             this.hide();
@@ -43,6 +115,9 @@ export class LyricsWindowManager {
         ipcMain.handle('lyrics:pick', async (_event, payload: { id?: number }) => {
             const id = Number(payload && payload.id);
             const track = this.currentTrack;
+            const trackKey = this.currentTrackKey;
+            const version = ++this.pickVersion;
+            const isCurrent = () => version === this.pickVersion && trackKey === this.currentTrackKey;
             if (!id || !track) {
                 this.sendPayload({ lines: [], source: 'error' });
                 return { ok: false };
@@ -54,6 +129,7 @@ export class LyricsWindowManager {
                     track.artistName,
                     track.duration,
                 );
+                if (!isCurrent()) return { ok: false };
                 if (lyrics && lyrics.lines.length > 0) {
                     this.currentLyrics = lyrics;
                     this.sendPayload(lyrics);
@@ -63,6 +139,7 @@ export class LyricsWindowManager {
                 this.sendPayload({ lines: [], source: 'error' });
                 return { ok: false };
             } catch (error) {
+                if (!isCurrent()) return { ok: false };
                 console.error('[Lyrics] pick failed:', error);
                 this.currentLyrics = null;
                 this.sendPayload({ lines: [], source: 'error' });
@@ -73,8 +150,10 @@ export class LyricsWindowManager {
 
     public async show(focus = true): Promise<void> {
         if (this.window) {
-            this.window.show();
-            if (focus) this.window.focus();
+            if (focus) {
+                this.window.show();
+                this.window.focus();
+            } else this.window.showInactive();
             return;
         }
 
@@ -109,7 +188,7 @@ export class LyricsWindowManager {
             // (an opaque window background made the fade invisible/janky).
             transparent: true,
             alwaysOnTop,
-            skipTaskbar: true,
+            skipTaskbar: alwaysOnTop,
             opacity,
             show: false,
             webPreferences: {
@@ -117,21 +196,26 @@ export class LyricsWindowManager {
                 contextIsolation: true,
                 nodeIntegration: false,
                 sandbox: false,
+                backgroundThrottling: false,
             },
         });
+        this.lastTopmostFlag = alwaysOnTop;
 
         // Windows can demote a topmost window (other topmost apps etc.) —
-        // re-assert it periodically so the lyrics window never sinks behind
-        // everything and becomes unreachable (it has no taskbar icon).
+        // re-assert pinned mode periodically. Normal mode keeps its taskbar entry
+        // and must not be pushed down the window stack by this timer.
         this.startTopmostGuard();
 
         // Show as soon as content loads, then replay the last lyrics payload —
         // messages sent before the renderer is ready are lost, which used to
         // leave the window stuck on "Loading lyrics...".
         this.window.webContents.on('did-finish-load', () => {
-            this.window?.show();
+            if (focus) this.window?.show();
+            else this.window?.showInactive();
             this.reassertTopmost();
             this.pushSettings();
+            this.window?.webContents.send('lyrics:appearance', this.appearance);
+            void this.loadArtwork();
             if (this.lastPayload !== undefined) {
                 this.sendPayload(this.lastPayload);
             }
@@ -166,7 +250,12 @@ export class LyricsWindowManager {
         if (!this.window || this.window.isDestroyed()) return;
         try {
             const flag = !!this.store.get('lyricsAlwaysOnTop', true);
-            this.window.setAlwaysOnTop(flag, flag ? 'screen-saver' : 'normal');
+            if (this.lastTopmostFlag !== flag) {
+                this.window.setSkipTaskbar(flag);
+                if (!flag) this.window.setAlwaysOnTop(false);
+                this.lastTopmostFlag = flag;
+            }
+            if (flag) this.window.setAlwaysOnTop(true, 'screen-saver');
         } catch {
             // window may be closing
         }
@@ -205,6 +294,12 @@ export class LyricsWindowManager {
         }
         this.lastPayload = payload;
         this.window?.webContents.send('lyrics:update', payload);
+        if (this.window && this.currentLyrics) {
+            this.window.webContents.send(
+                'lyrics:time-update',
+                this.lastKnownTime + (this.updateInterval ? Date.now() - this.lastUpdateTimestamp : 0),
+            );
+        }
     }
 
     /** Live-apply appearance settings from the store to the open window. */
@@ -221,8 +316,9 @@ export class LyricsWindowManager {
     }
 
     private pushSettings(): void {
-        const fontSize = this.store.get('lyricsFontSize', 18) as number;
-        this.window?.webContents.send('lyrics:settings', { fontSize });
+        const fontSize = this.store.get('lyricsFontSize', 24) as number;
+        const language = this.store.get('appLanguage', 'en') === 'ru' ? 'ru' : 'en';
+        this.window?.webContents.send('lyrics:settings', { fontSize, language });
     }
 
     public toggle(): void {
@@ -241,15 +337,20 @@ export class LyricsWindowManager {
         // Create unique key for this track
         const trackKey = `${trackName}|${artistName}|${duration}`;
         this.currentTrack = { trackName, artistName, duration };
-        this.dbg(`loadLyrics '${artistName} - ${trackName}' key=${trackKey}`);
+        this.updateAppearance(
+            trackName,
+            artistName,
+            this.appearance.trackName === trackName && this.appearance.artistName === artistName ? this.artworkUrl : '',
+            duration,
+        );
 
         // Skip if same track is already loaded
         if (trackKey === this.currentTrackKey) {
-            this.dbg('skip: same track already loaded');
             return;
         }
 
         this.currentTrackKey = trackKey;
+        this.pickVersion++;
 
         // Send loading state with track info
         this.sendPayload({ loading: true, trackName, artistName });
@@ -259,12 +360,10 @@ export class LyricsWindowManager {
 
             // Check if track changed during fetch
             if (trackKey !== this.currentTrackKey) {
-                this.dbg('discard: track changed during fetch');
                 return; // Track changed, discard result
             }
 
             if (lyrics && lyrics.lines.length > 0) {
-                this.dbg(`branch: LYRICS source=${lyrics.source} synced=${lyrics.synced} lines=${lyrics.lines.length}`);
                 this.currentLyrics = lyrics;
                 // Plain (Genius) text carries the localized "not synced" badge
                 this.sendPayload(
@@ -280,13 +379,11 @@ export class LyricsWindowManager {
             }
 
             if (candidates.length > 0) {
-                this.dbg(`branch: CANDIDATES count=${candidates.length}`);
                 this.currentLyrics = null;
                 this.sendPayload({ candidates, messages: { title: this.maybeText() } });
                 return;
             }
 
-            this.dbg('branch: NOT FOUND (auto-hide scheduled)');
             this.currentLyrics = null;
             this.sendPayload({
                 notFound: true,
@@ -296,7 +393,6 @@ export class LyricsWindowManager {
             });
         } catch (error) {
             console.error('Failed to load lyrics:', error);
-            this.dbg(`branch: ERROR ${(error as Error).message}`);
             if (trackKey !== this.currentTrackKey) return;
             this.currentLyrics = null;
             this.sendPayload({ lines: [], source: 'error' });
@@ -313,7 +409,8 @@ export class LyricsWindowManager {
     }
 
     public startTimeUpdates(): void {
-        this.stopTimeUpdates();
+        if (this.updateInterval) return;
+        this.lastUpdateTimestamp = Date.now();
 
         this.updateInterval = setInterval(() => {
             // Calculate elapsed time since last update
@@ -324,10 +421,13 @@ export class LyricsWindowManager {
                 this.window.webContents.send('lyrics:time-update', currentTime);
             }
         }, 100);
+        this.updateInterval.unref?.();
     }
 
     public stopTimeUpdates(): void {
         if (this.updateInterval) {
+            this.lastKnownTime += Date.now() - this.lastUpdateTimestamp;
+            this.lastUpdateTimestamp = Date.now();
             clearInterval(this.updateInterval);
             this.updateInterval = null;
         }

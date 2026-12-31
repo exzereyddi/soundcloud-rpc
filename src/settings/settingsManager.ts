@@ -3,12 +3,21 @@ import type ElectronStore = require('electron-store');
 import { TranslationService } from '../services/translationService';
 import type { ThemeColors } from '../utils/colorExtractor';
 import { join } from 'path';
+import { visualizationGroups, normalizeVisualizationMode } from './visualizationOptions';
+import { installVisualizationPreviews } from './visualizationPreviews';
+import { installVisualizationControls } from './visualizationControlsUI';
+import { normalizeVisualizationControls, normalizeVisualizationPreferences } from './visualizationControls';
+import { visualizationValues } from './visualizationOptions';
+import { nativeVisualizerShader } from '../services/nativeVisualizer';
+import { escapeSettingsAttribute, installSettingsPersistence } from './settingsPersistence';
 
 const isMac = process.platform === 'darwin';
 
 export class SettingsManager {
     private view: BrowserView | null = null;
     private isVisible = false;
+    private contentReady = false;
+    private renderSnapshot: Record<string, unknown> | null = null;
     private parentWindow: BrowserWindow;
     private store: ElectronStore;
     private translationService: TranslationService;
@@ -39,6 +48,11 @@ export class SettingsManager {
         }
     }
 
+    public open(): void {
+        if (!this.isVisible) this.show();
+        else this.view?.webContents.focus();
+    }
+
     private createView(): BrowserView {
         if (this.view) return this.view;
 
@@ -56,11 +70,21 @@ export class SettingsManager {
                 ...(isMac ? { spellcheck: false } : {}),
             },
         });
+        this.view.setBackgroundColor('#00000000');
 
         // add view immediately but keep off-screen until shown
         this.parentWindow.addBrowserView(this.view);
         this.view.setBounds({ x: 0, y: -10000, width: 0, height: 0 });
 
+        this.view.webContents.on('did-finish-load', () => {
+            this.contentReady = true;
+            if (this.isVisible && this.view) {
+                this.view.webContents
+                    .executeJavaScript("document.body.classList.add('visible')")
+                    .catch(() => undefined);
+            }
+        });
+        this.contentReady = false;
         // preload content
         this.view.webContents.loadURL(`data:text/html,${encodeURIComponent(this.getHtml())}`);
 
@@ -88,24 +112,43 @@ export class SettingsManager {
             (this.view.webContents as any).destroy();
         } catch {}
         this.view = null;
+        this.contentReady = false;
     }
 
     private updateBounds(): void {
         if (!this.view) return;
-        const bounds = this.parentWindow.getBounds();
-        const width = Math.min(500, Math.floor(bounds.width * 0.4));
-        const HEADER_HEIGHT = 32;
+        const bounds = this.parentWindow.getContentBounds();
+        // Extend the F1 backdrop under the transparent title bar.
 
         this.view.setBounds({
-            x: bounds.width - width,
-            y: HEADER_HEIGHT,
-            width,
-            height: bounds.height - HEADER_HEIGHT,
+            x: 0,
+            y: 0,
+            width: bounds.width,
+            height: bounds.height,
         });
     }
 
+    private getSetting(key: string, fallback?: unknown): unknown {
+        if (this.renderSnapshot) return Object.hasOwn(this.renderSnapshot, key) ? this.renderSnapshot[key] : fallback;
+        return this.store.get(key, fallback);
+    }
+
     private getHtml(): string {
-        const theme = this.store.get('theme', 'dark');
+        // electron-store reads/decrypts on every get. One official snapshot keeps
+        // a render consistent without dozens of synchronous disk reads at startup.
+        const previous = this.renderSnapshot;
+        const snapshot = this.store.store;
+        this.renderSnapshot = snapshot && typeof snapshot === 'object' && !Array.isArray(snapshot) ? snapshot : null;
+        try {
+            return this.renderHtml();
+        } finally {
+            this.renderSnapshot = previous;
+        }
+    }
+
+    private renderHtml(): string {
+        const theme = this.getSetting('theme', 'dark');
+        const visualizerMode = normalizeVisualizationMode(this.getSetting('visualizerMode', 'off'));
         return `
         <!DOCTYPE html>
         <html>
@@ -425,12 +468,6 @@ export class SettingsManager {
             .link:hover {
                 color: var(--accent);
                 text-decoration: none;
-            }
-            #createLastFmApiKey {
-                color: var(--link-color);
-            }
-            #createLastFmApiKey:hover {
-                color: var(--link-hover);
             }
             body::-webkit-scrollbar {
                 width: 8px;
@@ -847,12 +884,93 @@ export class SettingsManager {
                 padding: 24px 16px;
                 font-style: italic;
             }
+            html,body { height:100%; overflow:hidden!important; }
+            body { padding:0!important; background:rgba(8,10,14,.62); backdrop-filter:blur(12px); transform:none!important; transition:opacity .12s ease; user-select:none; -webkit-user-select:none; display:grid; place-items:center; }
+            input,textarea,[contenteditable=true] { user-select:text; -webkit-user-select:text; }
+            .setting-item[hidden] { display:none!important; }
+            .settings-shell { --menu-panel:#24262c; --menu-sidebar:#1d1f24; --menu-accent:#c2b5ed; display:grid; grid-template-columns:190px minmax(0,1fr); gap:14px; width:min(1040px,calc(100vw - 64px)); height:min(690px,calc(100vh - 64px)); min-height:0; background:none; }
+            html.theme-light .settings-shell { --menu-panel:#f8f9fb; --menu-sidebar:#edf0f5; --menu-accent:#8c76c6; }
+            .settings-shell :focus,.settings-shell :focus-visible { outline:none; }
+            .settings-sidebar,.settings-content { border:1px solid var(--border); border-radius:25px; box-shadow:0 22px 80px #0008; }
+            .settings-sidebar { display:flex; flex-direction:column; padding:26px 12px; background:var(--menu-sidebar); min-height:0; overflow:hidden; }
+            .settings-brand { font-size:21px; font-weight:650; padding:0 12px 22px; }
+            .settings-search { position:relative; flex-shrink:0; margin:-8px 0 15px; }
+            .settings-search:before { content:'⌕'; position:absolute; left:10px; top:5px; color:var(--text-secondary); font-size:19px; pointer-events:none; }
+            .settings-search input { width:100%; min-width:0; height:36px; border:1px solid var(--border); border-radius:9px; background:var(--menu-panel); color:var(--text-primary); padding:0 9px 0 30px; font-size:12px; outline:none; }
+            .settings-search input,.settings-search input:focus,.settings-search input:focus-visible { appearance:none; -webkit-appearance:none; border-color:var(--border); outline:none; box-shadow:none; }
+            .settings-search input::placeholder { color:var(--text-secondary); opacity:.8; }
+            .settings-nav button[hidden],.settings-panel [data-search-hidden=true],.visual-options button[hidden] { display:none!important; }
+            .settings-panel.is-searching .setting-group>h2 { display:flex; margin-bottom:18px; }
+            .settings-panel.is-searching .visual-categories { display:none; }
+            .settings-panel.is-searching .setting-group { margin-bottom:16px; }
+            .settings-search-match { box-shadow:inset 2px 0 var(--menu-accent); padding-left:10px; border-radius:3px; }
+            .settings-search-open { display:block!important; }
+            #settings-search-empty { padding:30px 12px; color:var(--text-secondary); text-align:center; font-size:13px; }
+            .settings-nav-wrap { position:relative; flex:1; min-height:0; }
+            .settings-nav { overflow-y:auto; display:flex; flex-direction:column; gap:4px; height:100%; scrollbar-width:none; }
+            .settings-nav::-webkit-scrollbar { display:none; }
+            .settings-nav button { flex-shrink:0; text-align:left; border:0; border-radius:8px; padding:11px 13px; background:transparent; color:var(--text-secondary); font-size:13px; cursor:pointer; }
+            .settings-nav button:hover { background:var(--bg-hover); color:var(--text-primary); }
+            .settings-nav button[aria-current=page] { background:var(--bg-hover); color:var(--text-primary); font-weight:600; box-shadow:inset 3px 0 var(--menu-accent); }
+            .settings-footer { padding:16px 0 0; margin-top:16px; border-top:1px solid var(--border); display:flex; justify-content:flex-end; flex-shrink:0; }
+            .settings-footer .button { width:auto; min-width:100px; padding:10px 18px; background:var(--menu-accent); color:var(--menu-panel); border-radius:9px; }
+            .settings-content { display:flex; flex-direction:column; overflow:hidden; padding:28px 30px 20px; min-width:0; min-height:0; background:var(--menu-panel); position:relative; }
+            .settings-heading { font-size:26px; font-weight:650; margin:0 0 24px; padding-right:40px; flex-shrink:0; }
+            .settings-panel { overflow-y:auto; min-height:0; flex:1; max-width:none; margin:0; padding-right:6px; width:100%; scrollbar-width:none; }
+            .settings-panel::-webkit-scrollbar { display:none; }
+            .setting-group { border:1px solid var(--border); padding:20px; border-radius:14px; }
+            .setting-group:hover { background:var(--bg-hover); }
+            .setting-group>h2 { display:none; }
+            .setting-group[hidden] { display:none!important; }
+            .setting-item { gap:20px; min-height:38px; }
+            .setting-item>span:first-child { flex:1; min-width:120px; }
+            .setting-item>div:not(.input-with-unit) { display:flex; align-items:center; justify-content:flex-end; flex-wrap:wrap; gap:8px; max-width:72%; }
+            .settings-content .setting-item .button { width:auto; min-width:105px; padding:10px 14px; border-radius:8px; white-space:nowrap; }
+            .description { max-width:850px; line-height:1.55; }
+            .close-btn,body.is-scrollable .close-btn { position:absolute; z-index:20; top:16px; right:16px; background:transparent; border:1px solid var(--border); border-radius:9px; }
+            .visual-categories { display:flex; flex-wrap:wrap; gap:8px; margin:24px 0 16px; }
+            .visual-categories button { background:transparent; border:1px solid var(--border); color:var(--text-secondary); padding:8px 13px; border-radius:20px; cursor:pointer; }
+            .visual-categories button[aria-pressed=true] { color:var(--text-primary); background:var(--bg-hover); border-color:var(--accent-muted); }
+            .visual-options { display:grid; grid-template-columns:repeat(auto-fit,minmax(210px,1fr)); gap:12px; }
+            .visual-options button { min-height:94px; text-align:left; background:var(--bg-secondary); border:1px solid var(--border); border-radius:12px; padding:18px; color:var(--text-primary); cursor:pointer; position:relative; overflow:hidden; font-size:14px; }
+            .visual-options button:before { content:''; position:absolute; width:130px; height:130px; right:-20px; top:-45px; background:radial-gradient(circle,#8c92c52e,transparent 70%); pointer-events:none; }
+            .visual-options button[aria-pressed=true] { border-color:var(--menu-accent); box-shadow:inset 0 0 0 1px var(--menu-accent); }
+            .visual-options button:hover { background:var(--bg-hover); }
+            .visual-options button { padding:0; display:flex; flex-direction:column; min-height:148px; }
+            .visual-options button:before { display:none; }
+            .visual-preview { display:block; position:relative; height:108px; width:100%; overflow:hidden; background:#141820; }
+            .visual-preview canvas { display:block; width:100%; height:108px; }
+            .visual-preview-cover { position:absolute; width:50px; height:50px; left:50%; top:50%; transform:translate(-50%,-50%); border-radius:7px; background:linear-gradient(145deg,#46546b,#1c2335); background-size:cover; background-position:center; box-shadow:0 6px 16px #0006; }
+            .visual-option-name { padding:13px 15px; font-size:13px; }
+            .rpc-preview-dock[hidden]{display:none!important}
+            .rpc-preview-dock{min-width:0;align-self:start;max-height:100%;overflow:auto;background:var(--menu-panel);border:1px solid var(--border);border-radius:25px;padding:20px;box-shadow:0 22px 80px #0008;scrollbar-width:none}
+            .rpc-preview-dock .preview-container{margin:0!important;width:100%;display:block!important}
+            .rpc-preview-dock .preview-panel{padding:0;border:0;background:transparent}
+            .rpc-preview-dock .discord-preview{padding:14px}
+            .rpc-preview-dock .setting-item{display:block}
+            .rpc-preview-dock .setting-item select{display:block;width:100%;margin-top:10px}
+            .rpc-preview-dock .activity-image-preview{flex-shrink:0}
+            .rpc-preview-dock .activity-details-preview{min-width:0;overflow-wrap:anywhere}
+            @media(min-width:1200px){.settings-shell.has-rpc-dock{width:min(1380px,calc(100vw - 64px));grid-template-columns:190px minmax(0,1fr) 310px}}
+            @media(max-width:1199px){#presencePreviewContainer{position:sticky;top:0;z-index:3;background:var(--menu-panel);margin-top:0}.activity-image-preview{max-width:70px;max-height:70px}}
+            @media(max-width:850px) { .settings-shell{grid-template-columns:165px minmax(0,1fr);gap:10px;width:calc(100vw - 28px);height:calc(100vh - 28px)} .settings-content{padding:25px 20px 18px} .settings-brand{font-size:18px;padding-left:9px} .settings-nav button{padding:10px 9px;font-size:12px} .setting-item{gap:12px;flex-wrap:wrap} .setting-item>div:not(.input-with-unit){max-width:100%} }
         </style>
+        <div class="settings-shell">
+        <aside class="settings-sidebar">
+            <div class="settings-brand" data-i18n="settingsTitle">${this.translationService.translate('settingsTitle')}</div>
+            <label class="settings-search"><input id="settings-search" type="search" placeholder="${this.translationService.translate('settingsSearchPlaceholder')}" aria-label="${this.translationService.translate('settingsSearch')}" autocomplete="off" spellcheck="false" data-i18n-placeholder="settingsSearchPlaceholder" data-i18n-aria-label="settingsSearch"></label>
+            <div class="settings-nav-wrap">
+                <nav class="settings-nav" id="settings-nav" aria-label="${this.translationService.translate('settingsSections')}" data-i18n-aria-label="settingsSections"></nav>
+            </div>
+        </aside>
+        <main class="settings-content" id="settings-content">
         <button class="close-btn" id="close-settings" title="${this.translationService.translate('closeSettings')}" data-i18n-title="closeSettings">
             <svg viewBox="0 0 24 24">
                 <path d="M19 6.41L17.59 5 12 10.59 6.41 5 5 6.41 10.59 12 5 17.59 6.41 19 12 13.41 17.59 19 19 17.59 13.41 12z"/>
             </svg>
         </button>
+        <h1 class="settings-heading" id="settings-heading">${this.translationService.translate('settingsTitle')}</h1>
+        <div id="settings-search-empty" role="status" hidden data-i18n="settingsSearchEmpty"></div>
         <div class="settings-panel">
             <div class="setting-group">
                 <h2 data-i18n="client">${this.translationService.translate('client')}</h2>
@@ -867,17 +985,15 @@ export class SettingsManager {
                 <div class="setting-item">
                     <span data-i18n="languageLabel">${this.translationService.translate('languageLabel')}</span>
                     <select id="appLanguage" class="theme-selector" style="min-width: 140px;">
-                        <option value="en" ${this.store.get('appLanguage', 'en') === 'en' ? 'selected' : ''}>English</option>
-                        <option value="ru" ${this.store.get('appLanguage', 'en') === 'ru' ? 'selected' : ''}>Русский</option>
-                        <option value="es" ${this.store.get('appLanguage', 'en') === 'es' ? 'selected' : ''}>Español</option>
-                        <option value="pt-BR" ${this.store.get('appLanguage', 'en') === 'pt-BR' ? 'selected' : ''}>Português</option>
+                        <option value="en" ${this.translationService.getLanguage() === 'en' ? 'selected' : ''}>English</option>
+                        <option value="ru" ${this.translationService.getLanguage() === 'ru' ? 'selected' : ''}>Русский</option>
                     </select>
                 </div>
                 <div class="description" data-i18n="languageDescription">${this.translationService.translate('languageDescription')}</div>
                 <div class="setting-item">
                     <span data-i18n="minimizeToTray">${this.translationService.translate('minimizeToTray')}</span>
                     <label class="toggle">
-                        <input type="checkbox" id="minimizeToTray" ${this.store.get('minimizeToTray', true) ? 'checked' : ''}>
+                        <input type="checkbox" id="minimizeToTray" ${this.getSetting('minimizeToTray', true) ? 'checked' : ''}>
                         <span class="slider"></span>
                     </label>
                 </div>
@@ -885,7 +1001,7 @@ export class SettingsManager {
                 <div class="setting-item">
                     <span data-i18n="enableNavigationControls">${this.translationService.translate('enableNavigationControls')}</span>
                     <label class="toggle">
-                        <input type="checkbox" id="navigationControlsEnabled" ${this.store.get('navigationControlsEnabled', false) ? 'checked' : ''}>
+                        <input type="checkbox" id="navigationControlsEnabled" ${this.getSetting('navigationControlsEnabled', false) ? 'checked' : ''}>
                         <span class="slider"></span>
                     </label>
                 </div>
@@ -894,28 +1010,27 @@ export class SettingsManager {
                     <span data-i18n="uiScale">${this.translationService.translate('uiScale')}</span>
                     <div class="input-with-unit">
                         <input type="range" id="uiScale" min="0.5" max="2" step="0.05" value="${
-                            this.store.get('uiScale', 1) as number
+                            this.getSetting('uiScale', 1) as number
                         }">
-                        <span class="unit-symbol" id="uiScaleValue">${Math.round((this.store.get('uiScale', 1) as number) * 100)}%</span>
+                        <span class="unit-symbol" id="uiScaleValue">${Math.round((this.getSetting('uiScale', 1) as number) * 100)}%</span>
                     </div>
                 </div>
                 <div class="description" data-i18n="uiScaleDescription">${this.translationService.translate('uiScaleDescription')}</div>
                 <div class="setting-item">
-                    <span data-i18n="enableAutoUpdater">${this.translationService.translate('enableAutoUpdater')}</span>
-                    <label class="toggle">
-                        <input type="checkbox" id="autoUpdaterEnabled" ${this.store.get('autoUpdaterEnabled', true) ? 'checked' : ''}>
-                        <span class="slider"></span>
-                    </label>
+                    <span data-i18n="visualizationCover">${this.translationService.translate('visualizationCover')}</span>
+                    <select id="visualizerMode" class="theme-selector" style="min-width: 150px;">
+                        <option value="off" data-i18n="visualizationOff" ${visualizerMode === 'off' ? 'selected' : ''}>${this.translationService.translate('visualizationOff')}</option>
+                        ${visualizationGroups.map((group) => `<optgroup data-i18n-label="${group.titleKey}" label="${this.translationService.translate(group.titleKey)}">${group.modes.map((mode) => `<option value="${mode.value}" data-i18n="${mode.titleKey}" ${visualizerMode === mode.value ? 'selected' : ''}>${this.translationService.translate(mode.titleKey)}</option>`).join('')}</optgroup>`).join('')}
+                    </select>
                 </div>
+                <div class="description" data-i18n="visualizationDescription">${this.translationService.translate('visualizationDescription')}</div>
                 <div class="setting-item">
                     <span data-i18n="enableTrackParser">${this.translationService.translate('enableTrackParser')}</span>
                     <label class="toggle">
-                        <input type="checkbox" id="trackParserEnabled" ${this.store.get('trackParserEnabled', true) ? 'checked' : ''}>
+                        <input type="checkbox" id="trackParserEnabled" ${this.getSetting('trackParserEnabled', true) ? 'checked' : ''}>
                         <span class="slider"></span>
                     </label>
                 </div>
-                <div class="description" data-i18n="trackParserDescription">${this.translationService.translate('trackParserDescription')}</div>
-                <div class="description" data-i18n="autoUpdaterDescription">${this.translationService.translate('autoUpdaterDescription')}</div>
             </div>
 
             <div class="setting-group">
@@ -923,7 +1038,7 @@ export class SettingsManager {
                 <div class="setting-item">
                     <span data-i18n="cacheAudio">${this.translationService.translate('cacheAudio')}</span>
                     <label class="toggle">
-                        <input type="checkbox" id="cacheAudioEnabled" ${this.store.get('cacheAudioEnabled', true) ? 'checked' : ''}>
+                        <input type="checkbox" id="cacheAudioEnabled" ${this.getSetting('cacheAudioEnabled', true) ? 'checked' : ''}>
                         <span class="slider"></span>
                     </label>
                 </div>
@@ -931,7 +1046,7 @@ export class SettingsManager {
                 <div class="setting-item">
                     <span data-i18n="prefetchNext">${this.translationService.translate('prefetchNext')}</span>
                     <label class="toggle">
-                        <input type="checkbox" id="prefetchNextEnabled" ${this.store.get('prefetchNextEnabled', true) ? 'checked' : ''}>
+                        <input type="checkbox" id="prefetchNextEnabled" ${this.getSetting('prefetchNextEnabled', true) ? 'checked' : ''}>
                         <span class="slider"></span>
                     </label>
                 </div>
@@ -939,22 +1054,38 @@ export class SettingsManager {
                 <div class="setting-item">
                     <span data-i18n="cacheArt">${this.translationService.translate('cacheArt')}</span>
                     <label class="toggle">
-                        <input type="checkbox" id="cacheArtEnabled" ${this.store.get('cacheArtEnabled', true) ? 'checked' : ''}>
+                        <input type="checkbox" id="cacheArtEnabled" ${this.getSetting('cacheArtEnabled', true) ? 'checked' : ''}>
                         <span class="slider"></span>
                     </label>
                 </div>
                 <div class="description" data-i18n="cacheArtDescription">${this.translationService.translate('cacheArtDescription')}</div>
                 <div class="setting-item">
+                    <span data-i18n="cachePages">${this.translationService.translate('cachePages')}</span>
+                    <label class="toggle">
+                        <input type="checkbox" id="cachePagesEnabled" ${this.getSetting('cachePagesEnabled', true) ? 'checked' : ''}>
+                        <span class="slider"></span>
+                    </label>
+                </div>
+                <div class="description" data-i18n="cachePagesDescription">${this.translationService.translate('cachePagesDescription')}</div>
+                <div class="setting-item">
+                    <span data-i18n="restorePagePosition">${this.translationService.translate('restorePagePosition')}</span>
+                    <label class="toggle">
+                        <input type="checkbox" id="restorePagePositionEnabled" ${this.getSetting('restorePagePositionEnabled', true) ? 'checked' : ''}>
+                        <span class="slider"></span>
+                    </label>
+                </div>
+                <div class="description" data-i18n="restorePagePositionDescription">${this.translationService.translate('restorePagePositionDescription')}</div>
+                <div class="setting-item">
                     <span data-i18n="playedMark">${this.translationService.translate('playedMark')}</span>
                     <label class="toggle">
-                        <input type="checkbox" id="playedMarkEnabled" ${this.store.get('playedMarkEnabled', true) ? 'checked' : ''}>
+                        <input type="checkbox" id="playedMarkEnabled" ${this.getSetting('playedMarkEnabled', true) ? 'checked' : ''}>
                         <span class="slider"></span>
                     </label>
                 </div>
                 <div class="description" data-i18n="playedMarkDescription">${this.translationService.translate('playedMarkDescription')}</div>
                 <div class="setting-item">
                     <span data-i18n="cacheLimit">${this.translationService.translate('cacheLimit')}</span>
-                    <input type="number" class="textInput" id="cacheMaxMB" min="50" max="51200" value="${this.store.get('cacheMaxMB', 2048)}" style="width: 90px">
+                    <input type="number" class="textInput" id="cacheMaxMB" min="50" max="51200" value="${this.getSetting('cacheMaxMB', 2048)}" style="width: 90px">
                 </div>
                 <div class="description" data-i18n="cacheLimitDescription">${this.translationService.translate('cacheLimitDescription')}</div>
                 <div class="setting-item">
@@ -963,7 +1094,7 @@ export class SettingsManager {
                 </div>
                 <div class="setting-item">
                     <span data-i18n="cacheApiTtl">${this.translationService.translate('cacheApiTtl')}</span>
-                    <input type="number" class="textInput" id="cacheApiTtl" min="5" max="10080" value="${this.store.get('cacheApiTtl', 60)}" style="width: 80px">
+                    <input type="number" class="textInput" id="cacheApiTtl" min="5" max="10080" value="${this.getSetting('cacheApiTtl', 60)}" style="width: 80px">
                 </div>
                 <div class="description" data-i18n="cacheApiTtlDescription">${this.translationService.translate('cacheApiTtlDescription')}</div>
                 <div class="setting-item">
@@ -992,44 +1123,44 @@ export class SettingsManager {
                 <div class="setting-item">
                     <span data-i18n="lanApi">${this.translationService.translate('lanApi')}</span>
                     <label class="toggle">
-                        <input type="checkbox" id="lanApiEnabled" ${this.store.get('lanApiEnabled', false) ? 'checked' : ''}>
+                        <input type="checkbox" id="lanApiEnabled" ${this.getSetting('lanApiEnabled', false) ? 'checked' : ''}>
                         <span class="slider"></span>
                     </label>
                 </div>
                 <div class="setting-item">
                     <span data-i18n="lanApiPort">${this.translationService.translate('lanApiPort')}</span>
-                    <input type="text" class="textInput" id="lanApiPort" value="${this.store.get('lanApiPort', '7345')}" style="width: 90px">
+                    <input type="number" min="1" max="65535" step="1" class="textInput" id="lanApiPort" value="${escapeSettingsAttribute(this.getSetting('lanApiPort', '7345'))}" style="width: 90px">
                 </div>
                 <div class="description" data-i18n="lanApiDescription">${this.translationService.translate('lanApiDescription')}</div>
                 <div class="setting-item">
                     <span data-i18n="lyricsEnabled">${this.translationService.translate('lyricsEnabled')}</span>
                     <label class="toggle">
-                        <input type="checkbox" id="lyricsEnabled" ${this.store.get('lyricsEnabled', false) ? 'checked' : ''}>
+                        <input type="checkbox" id="lyricsEnabled" ${this.getSetting('lyricsEnabled', false) ? 'checked' : ''}>
                         <span class="slider"></span>
                     </label>
                 </div>
                 <div class="description" data-i18n="lyricsDescription">${this.translationService.translate('lyricsDescription')}</div>
                 <div class="setting-item">
                     <span data-i18n="lyricsOpacity">${this.translationService.translate('lyricsOpacity')}</span>
-                    <input type="range" id="lyricsOpacity" min="20" max="100" step="5" value="${this.store.get('lyricsOpacity', 100)}" style="width: 140px">
-                    <span id="lyricsOpacityValue" style="min-width:36px;text-align:right;font-size:12px">${this.store.get('lyricsOpacity', 100)}%</span>
+                    <input type="range" id="lyricsOpacity" min="20" max="100" step="5" value="${this.getSetting('lyricsOpacity', 100)}" style="width: 140px">
+                    <span id="lyricsOpacityValue" style="min-width:36px;text-align:right;font-size:12px">${this.getSetting('lyricsOpacity', 100)}%</span>
                 </div>
                 <div class="setting-item">
                     <span data-i18n="lyricsFontSize">${this.translationService.translate('lyricsFontSize')}</span>
-                    <input type="range" id="lyricsFontSize" min="12" max="32" step="1" value="${this.store.get('lyricsFontSize', 18)}" style="width: 140px">
-                    <span id="lyricsFontSizeValue" style="min-width:36px;text-align:right;font-size:12px">${this.store.get('lyricsFontSize', 18)}px</span>
+                    <input type="range" id="lyricsFontSize" min="12" max="32" step="1" value="${this.getSetting('lyricsFontSize', 24)}" style="width: 140px">
+                    <span id="lyricsFontSizeValue" style="min-width:36px;text-align:right;font-size:12px">${this.getSetting('lyricsFontSize', 24)}px</span>
                 </div>
                 <div class="setting-item">
                     <span data-i18n="lyricsAlwaysOnTop">${this.translationService.translate('lyricsAlwaysOnTop')}</span>
                     <label class="toggle">
-                        <input type="checkbox" id="lyricsAlwaysOnTop" ${this.store.get('lyricsAlwaysOnTop', true) ? 'checked' : ''}>
+                        <input type="checkbox" id="lyricsAlwaysOnTop" ${this.getSetting('lyricsAlwaysOnTop', true) ? 'checked' : ''}>
                         <span class="slider"></span>
                     </label>
                 </div>
                 <div class="setting-item">
                     <span data-i18n="lyricsHideDelay">${this.translationService.translate('lyricsHideDelay')}</span>
-                    <input type="range" id="lyricsHideDelay" min="0.1" max="2" step="0.1" value="${this.store.get('lyricsHideDelay', 2)}" style="width: 140px">
-                    <span id="lyricsHideDelayValue" style="min-width:36px;text-align:right;font-size:12px">${(this.store.get('lyricsHideDelay', 2) as number).toFixed(1)}s</span>
+                    <input type="range" id="lyricsHideDelay" min="0.1" max="2" step="0.1" value="${this.getSetting('lyricsHideDelay', 2)}" style="width: 140px">
+                    <span id="lyricsHideDelayValue" style="min-width:36px;text-align:right;font-size:12px">${(this.getSetting('lyricsHideDelay', 2) as number).toFixed(1)}s</span>
                 </div>
             </div>
 
@@ -1070,8 +1201,8 @@ export class SettingsManager {
             </div>
 
             <div class="setting-group">
-                <h2>
-                    UI Customization
+                <h2 data-i18n="interfaceSettings">
+                    ${this.translationService.translate('interfaceSettings')}
                     <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24">
                         <path d="M12 2C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2zm-1 17.93c-3.95-.49-7-3.85-7-7.93 0-.62.08-1.21.21-1.79L9 15v1c0 1.1.9 2 2 2v1.93zm6.9-2.54c-.26-.81-1-1.39-1.9-1.39h-1v-3c0-.55-.45-1-1-1H8v-2h2c.55 0 1-.45 1-1V7h2c1.1 0 2-.9 2-2v-.41c2.93 1.19 5 4.06 5 7.41 0 2.08-.8 3.97-2.1 5.39z"/>
                     </svg>
@@ -1079,7 +1210,7 @@ export class SettingsManager {
                 <div class="setting-item">
                     <span data-i18n="hidePromotions">${this.translationService.translate('hidePromotions')}</span>
                     <label class="toggle">
-                        <input type="checkbox" id="hidePromotions" ${this.store.get('hidePromotions', true) ? 'checked' : ''}>
+                        <input type="checkbox" id="hidePromotions" ${this.getSetting('hidePromotions', true) ? 'checked' : ''}>
                         <span class="slider"></span>
                     </label>
                 </div>
@@ -1087,7 +1218,7 @@ export class SettingsManager {
                 <div class="setting-item">
                     <span data-i18n="hideEventsNearYou">${this.translationService.translate('hideEventsNearYou')}</span>
                     <label class="toggle">
-                        <input type="checkbox" id="hideEventsNearYou" ${this.store.get('hideEventsNearYou', true) ? 'checked' : ''}>
+                        <input type="checkbox" id="hideEventsNearYou" ${this.getSetting('hideEventsNearYou', true) ? 'checked' : ''}>
                         <span class="slider"></span>
                     </label>
                 </div>
@@ -1095,7 +1226,7 @@ export class SettingsManager {
                 <div class="setting-item">
                     <span data-i18n="hideArtistUpsells">${this.translationService.translate('hideArtistUpsells')}</span>
                     <label class="toggle">
-                        <input type="checkbox" id="hideArtistUpsells" ${this.store.get('hideArtistUpsells', true) ? 'checked' : ''}>
+                        <input type="checkbox" id="hideArtistUpsells" ${this.getSetting('hideArtistUpsells', true) ? 'checked' : ''}>
                         <span class="slider"></span>
                     </label>
                 </div>
@@ -1103,27 +1234,27 @@ export class SettingsManager {
             </div>
 			
 			<div class="setting-group">
-                <h2>
-                    Account Manager
+                <h2 data-i18n="accounts">
+                    ${this.translationService.translate('accounts')}
                     <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="currentColor">
                         <path d="M12 12c2.21 0 4-1.79 4-4s-1.79-4-4-4-4 1.79-4 4 1.79 4 4 4zm0 2c-2.67 0-8 1.34-8 4v2h16v-2c0-2.66-5.33-4-8-4z"/>
                     </svg>
                 </h2>
                 <div class="setting-item">
-                    <span>Switch Account</span>
+                    <span data-i18n="accountSwitch">${this.translationService.translate('accountSwitch')}</span>
                     <div style="display: flex; gap: 8px; align-items: center;">
                         <select id="accountSelector" class="theme-selector" style="min-width: 120px;">
                         </select>
-                        <button id="addAccountBtn" class="theme-button" style="padding: 8px; flex: 0; min-width: 36px; display: flex; justify-content: center;" title="Add Account">
+                        <button id="addAccountBtn" class="theme-button" style="padding: 8px; flex: 0; min-width: 36px; display: flex; justify-content: center;" data-i18n-title="accountAdd" title="${this.translationService.translate('accountAdd')}">
                             <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor"><path d="M19 13h-6v6h-2v-6H5v-2h6V5h2v6h6v2z"/></svg>
                         </button>
                     </div>
                 </div>
                 <div class="setting-item" style="margin-top: 4px;">
                     <span></span>
-                    <button id="logoutBtn" class="theme-button" style="background: var(--bg-hover); color: #ff5500;">Log Out of Current Account</button>
+                    <button id="logoutBtn" class="theme-button" style="background: var(--bg-hover); color: #ff5500;" data-i18n="accountLogout">${this.translationService.translate('accountLogout')}</button>
                 </div>
-                <div class="description">App will restart to load new session safely.</div>
+                <div class="description" data-i18n="accountRestartDescription">${this.translationService.translate('accountRestartDescription')}</div>
             </div>
 
             <div class="setting-group">
@@ -1131,7 +1262,7 @@ export class SettingsManager {
                 <div class="setting-item">
                     <span data-i18n="enableAdBlocker">${this.translationService.translate('enableAdBlocker')}</span>
                     <label class="toggle">
-                        <input type="checkbox" id="adBlocker" ${this.store.get('adBlocker') ? 'checked' : ''}>
+                        <input type="checkbox" id="adBlocker" ${this.getSetting('adBlocker') ? 'checked' : ''}>
                         <span class="slider"></span>
                     </label>
                 </div>
@@ -1144,52 +1275,21 @@ export class SettingsManager {
                 <div class="setting-item">
                     <span data-i18n="enableProxy">${this.translationService.translate('enableProxy')}</span>
                     <label class="toggle">
-                        <input type="checkbox" id="proxyEnabled" ${this.store.get('proxyEnabled') ? 'checked' : ''}>
+                        <input type="checkbox" id="proxyEnabled" ${this.getSetting('proxyEnabled') ? 'checked' : ''}>
                         <span class="slider"></span>
                     </label>
                 </div>
                 <div class="input-group" id="proxyFields" style="display: ${
-                    this.store.get('proxyEnabled') ? 'block' : 'none'
+                    this.getSetting('proxyEnabled') ? 'block' : 'none'
                 }">
-                    <input type="text" class="textInput" id="proxyHost" placeholder="${this.translationService.translate('proxyHost')}" data-i18n-placeholder="proxyHost" value="${
-                        this.store.get('proxyHost') || ''
-                    }">
-                    <input type="text" class="textInput" id="proxyPort" placeholder="${this.translationService.translate('proxyPort')}" data-i18n-placeholder="proxyPort" value="${
-                        this.store.get('proxyPort') || ''
-                    }">
+                    <input type="text" class="textInput" id="proxyHost" placeholder="${this.translationService.translate('proxyHost')}" data-i18n-placeholder="proxyHost" value="${escapeSettingsAttribute(
+                        this.getSetting('proxyHost', ''),
+                    )}">
+                    <input type="text" class="textInput" id="proxyPort" placeholder="${this.translationService.translate('proxyPort')}" data-i18n-placeholder="proxyPort" value="${escapeSettingsAttribute(
+                        this.getSetting('proxyPort', ''),
+                    )}">
                 </div>
                 <div class="description" data-i18n="proxyDescription">${this.translationService.translate('proxyDescription')}</div>
-            </div>
-
-            <div class="setting-group">
-                <h2 data-i18n="lastfm">
-                    ${this.translationService.translate('lastfm')}
-                    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24">
-                        <path d="M10.599 17.211l-.881-2.393s-1.433 1.596-3.579 1.596c-1.9 0-3.249-1.652-3.249-4.296 0-3.385 1.708-4.596 3.388-4.596 2.418 0 3.184 1.568 3.845 3.578l.871 2.751c.87 2.672 2.508 4.818 7.238 4.818 3.386 0 5.673-1.037 5.673-3.77 0-2.209-1.258-3.358-3.595-3.906l-1.738-.381c-1.193-.274-1.546-.763-1.546-1.59 0-.934.736-1.485 1.937-1.485 1.313 0 2.024.488 2.14 1.652l2.745-.33c-.225-2.511-1.937-3.541-4.745-3.541-2.479 0-4.897.934-4.897 3.947 0 1.877.902 3.063 3.172 3.608l1.871.439c1.402.332 1.866.916 1.866 1.713 0 1.021-.992 1.441-2.869 1.441-2.779 0-3.936-1.457-4.596-3.469l-.901-2.75c-1.156-3.574-3.004-4.896-6.669-4.896C2.147 5.297 0 7.802 0 12.244c0 4.325 2.208 6.638 6.169 6.638 3.193 0 4.43-1.671 4.43-1.671z"/>
-                    </svg>
-                </h2>
-                <div class="setting-item">
-                    <span data-i18n="enableLastFm">${this.translationService.translate('enableLastFm')}</span>
-                    <label class="toggle">
-                        <input type="checkbox" id="lastFmEnabled" ${this.store.get('lastFmEnabled') ? 'checked' : ''}>
-                        <span class="slider"></span>
-                    </label>
-                </div>
-                <div class="input-group" id="lastFmFields" style="display: ${
-                    this.store.get('lastFmEnabled') ? 'block' : 'none'
-                }">
-                    <input type="text" class="textInput" id="lastFmApiKey" placeholder="${this.translationService.translate('lastFmApiKey')}" data-i18n-placeholder="lastFmApiKey" value="${
-                        this.store.get('lastFmApiKey') || ''
-                    }">
-                    <input type="password" class="textInput" id="lastFmSecret" placeholder="${this.translationService.translate('lastFmApiSecret')}" data-i18n-placeholder="lastFmApiSecret" value="${
-                        this.store.get('lastFmSecret') || ''
-                    }">
-                </div>
-                <div class="description" data-i18n="lastFmDescription">${this.translationService.translate('lastFmDescription')}</div>
-                <div class="description">
-                    <a href="#" id="createLastFmApiKey" class="link" data-i18n="createApiKeyLastFm">${this.translationService.translate('createApiKeyLastFm')}</a>
-                    - <span data-i18n="noCallbackUrl">${this.translationService.translate('noCallbackUrl')}</span>
-                </div>
             </div>
 
             <div class="setting-group">
@@ -1202,21 +1302,21 @@ export class SettingsManager {
                 <div class="setting-item">
                     <span data-i18n="enableWebhooks">${this.translationService.translate('enableWebhooks')}</span>
                     <label class="toggle">
-                        <input type="checkbox" id="webhookEnabled" ${this.store.get('webhookEnabled') ? 'checked' : ''}>
+                        <input type="checkbox" id="webhookEnabled" ${this.getSetting('webhookEnabled') ? 'checked' : ''}>
                         <span class="slider"></span>
                     </label>
                 </div>
                 <div class="input-group" id="webhookFields" style="display: ${
-                    this.store.get('webhookEnabled') ? 'block' : 'none'
+                    this.getSetting('webhookEnabled') ? 'block' : 'none'
                 }">
-                    <input type="url" class="textInput" id="webhookUrl" placeholder="${this.translationService.translate('webhookUrl')}" data-i18n-placeholder="webhookUrl" value="${
-                        this.store.get('webhookUrl') || ''
-                    }">
+                    <input type="url" class="textInput" id="webhookUrl" placeholder="${this.translationService.translate('webhookUrl')}" data-i18n-placeholder="webhookUrl" value="${escapeSettingsAttribute(
+                        this.getSetting('webhookUrl', ''),
+                    )}">
                     <div class="setting-item">
                         <span data-i18n="webhookTrigger">${this.translationService.translate('webhookTrigger')}</span>
                         <div class="input-with-unit">
                             <input type="number" id="webhookTriggerPercentage" class="textInput" style="width: 80px;" min="0" max="100" step="1" value="${
-                                this.store.get('webhookTriggerPercentage') || 50
+                                this.getSetting('webhookTriggerPercentage') ?? 50
                             }">
                             <span class="unit-symbol">%</span>
                         </div>
@@ -1226,7 +1326,7 @@ export class SettingsManager {
                     ${this.translationService.translate('webhookDescription')}
                 </div>
                 <div class="webhook-example-container" id="webhookFields2" style="display: ${
-                    this.store.get('webhookEnabled') ? 'block' : 'none'
+                    this.getSetting('webhookEnabled') ? 'block' : 'none'
                 }">
                     <div class="example-toggle" id="webhookExampleToggle">
                         <span class="example-toggle-text" data-i18n="showWebhookExample">${this.translationService.translate('showWebhookExample')}</span>
@@ -1258,7 +1358,7 @@ export class SettingsManager {
                     <span data-i18n="enableRichPresence">${this.translationService.translate('enableRichPresence')}</span>
                     <label class="toggle">
                         <input type="checkbox" id="discordRichPresence" ${
-                            this.store.get('discordRichPresence') ? 'checked' : ''
+                            this.getSetting('discordRichPresence') ? 'checked' : ''
                         }>
                         <span class="slider"></span>
                     </label>
@@ -1268,7 +1368,7 @@ export class SettingsManager {
                     <span data-i18n="displayWhenPaused">${this.translationService.translate('displayWhenPaused')}</span>
                     <label class="toggle">
                         <input type="checkbox" id="displayWhenIdling" ${
-                            this.store.get('displayWhenIdling') ? 'checked' : ''
+                            this.getSetting('displayWhenIdling') ? 'checked' : ''
                         }>
                         <span class="slider"></span>
                     </label>
@@ -1278,7 +1378,7 @@ export class SettingsManager {
                     <span data-i18n="displaySmallIcon">${this.translationService.translate('displaySmallIcon')}</span>
                     <label class="toggle">
                         <input type="checkbox" id="displaySCSmallIcon" ${
-                            this.store.get('displaySCSmallIcon') ? 'checked' : ''
+                            this.getSetting('displaySCSmallIcon') ? 'checked' : ''
                         }>
                         <span class="slider"></span>
                     </label>
@@ -1287,25 +1387,15 @@ export class SettingsManager {
                 <div class="setting-item">
                     <span data-i18n="displayButtons">${this.translationService.translate('displayButtons')}</span>
                     <label class="toggle">
-                        <input type="checkbox" id="displayButtons" ${this.store.get('displayButtons') ? 'checked' : ''}>
+                        <input type="checkbox" id="displayButtons" ${this.getSetting('displayButtons') ? 'checked' : ''}>
                         <span class="slider"></span>
                     </label>
                 </div>
                 <div class="description" data-i18n="displayButtonsDescription">${this.translationService.translate('displayButtonsDescription')}</div>
-                <div class="setting-item">
-                    <span data-i18n="useArtistInStatusLine">${this.translationService.translate('useArtistInStatusLine')}</span>
-                    <label class="toggle">
-                        <input type="checkbox" id="useArtistInStatusLineToggle" ${
-                            (this.store.get('statusDisplayType') as number) === 1 ? 'checked' : ''
-                        }>
-                        <span class="slider"></span>
-                    </label>
-                </div>
-                <div class="description" data-i18n="useArtistInStatusLineDescription">${this.translationService.translate('useArtistInStatusLineDescription')}</div>
-                <div class="setting-item">
+                <div class="setting-item"><span data-i18n="rpcHeaderLabel">${this.translationService.translate('rpcHeaderLabel')}</span><select id="rpcHeaderPreset" class="theme-selector"><option value="default" ${this.getSetting('rpcHeaderPreset', 'default') === 'default' ? 'selected' : ''} data-i18n="rpcHeaderDefault">${this.translationService.translate('rpcHeaderDefault')}</option><option value="title" ${this.getSetting('rpcHeaderPreset', 'default') === 'title' ? 'selected' : ''} data-i18n="rpcTrackName">${this.translationService.translate('rpcTrackName')}</option><option value="artist" ${this.getSetting('rpcHeaderPreset', 'default') === 'artist' ? 'selected' : ''} data-i18n="rpcOptArtist">${this.translationService.translate('rpcOptArtist')}</option><option value="custom" ${this.getSetting('rpcHeaderPreset', 'default') === 'custom' ? 'selected' : ''} data-i18n="rpcHeaderCustom">${this.translationService.translate('rpcHeaderCustom')}</option></select></div><div class="setting-item" id="rpcHeaderTextWrap"><input id="rpcHeaderText" class="textInput" maxlength="64" value="${escapeSettingsAttribute(this.getSetting('rpcHeaderText', ''))}" placeholder="SoundCloud"></div><div class="description"><span data-i18n="rpcHeaderHint">${this.translationService.translate('rpcHeaderHint')}</span></div><div class="setting-item"><span data-i18n="rpcSwapLines">${this.translationService.translate('rpcSwapLines')}</span><label class="toggle"><input type="checkbox" id="rpcSwapLines" ${this.getSetting('rpcSwapLines', false) ? 'checked' : ''}><span class="slider"></span></label></div><div class="setting-item"><span data-i18n="rpcPauseOrder">${this.translationService.translate('rpcPauseOrder')}</span><select class="theme-selector" id="rpcPauseOrder"><option value="pause-first" ${this.getSetting('rpcPauseOrder', 'pause-first') === 'pause-first' ? 'selected' : ''} data-i18n="rpcPauseFirst">${this.translationService.translate('rpcPauseFirst')}</option><option value="title-first" ${this.getSetting('rpcPauseOrder', 'pause-first') === 'title-first' ? 'selected' : ''} data-i18n="rpcTitleFirst">${this.translationService.translate('rpcTitleFirst')}</option></select></div><div class="setting-item">
                     <span data-i18n="rpcHideTitles">${this.translationService.translate('rpcHideTitles')}</span>
                     <label class="toggle">
-                        <input type="checkbox" id="rpcHideTitles" ${this.store.get('rpcHideTitles', false) ? 'checked' : ''}>
+                        <input type="checkbox" id="rpcHideTitles" ${this.getSetting('rpcHideTitles', false) ? 'checked' : ''}>
                         <span class="slider"></span>
                     </label>
                 </div>
@@ -1313,70 +1403,70 @@ export class SettingsManager {
                 <div class="setting-item">
                     <span data-i18n="rpcTemplateDetails">${this.translationService.translate('rpcTemplateDetails')}</span>
                     <select id="rpcDetailsPreset" class="theme-selector" style="min-width: 200px">
+                        <option value="none" data-template="{none}" data-i18n="rpcOptNone">${this.translationService.translate('rpcOptNone')}</option>
                         <option value="default" data-template="" data-i18n="rpcOptDefault">${this.translationService.translate('rpcOptDefault')}</option>
                         <option value="artist" data-template="{artist}" data-i18n="rpcOptArtist">${this.translationService.translate('rpcOptArtist')}</option>
                         <option value="artistTitle" data-template="{artist} — {title}" data-i18n="rpcOptArtistTitle">${this.translationService.translate('rpcOptArtistTitle')}</option>
                         <option value="titleArtist" data-template="{title} — {artist}" data-i18n="rpcOptTitleArtist">${this.translationService.translate('rpcOptTitleArtist')}</option>
                         <option value="elapsed" data-template="{elapsed}" data-i18n="rpcOptElapsed">${this.translationService.translate('rpcOptElapsed')}</option>
                         <option value="elapsedDuration" data-template="{elapsed} / {duration}" data-i18n="rpcOptElapsedDuration">${this.translationService.translate('rpcOptElapsedDuration')}</option>
-                        <option value="volume" data-template="🔊 {volume}" data-i18n="rpcOptVolume">${this.translationService.translate('rpcOptVolume')}</option>
                         <option value="custom" data-i18n="rpcOptCustom">${this.translationService.translate('rpcOptCustom')}</option>
                     </select>
                 </div>
                 <div class="setting-item" id="rpcDetailsTemplateWrap" style="display:none">
                     <span></span>
-                    <input type="text" class="textInput" id="rpcDetailsTemplate" value="${String(this.store.get('rpcDetailsTemplate', '')).replace(/"/g, '&quot;')}" placeholder="{title}" style="width: 230px">
+                    <input type="text" class="textInput" id="rpcDetailsTemplate" value="${escapeSettingsAttribute(this.getSetting('rpcDetailsTemplate', ''))}" placeholder="{title}" style="width: 230px">
                 </div>
                 <div class="setting-item">
                     <span data-i18n="rpcTemplateState">${this.translationService.translate('rpcTemplateState')}</span>
                     <select id="rpcStatePreset" class="theme-selector" style="min-width: 200px">
+                        <option value="none" data-template="{none}" data-i18n="rpcOptNone">${this.translationService.translate('rpcOptNone')}</option>
                         <option value="default" data-template="" data-i18n="rpcOptDefault">${this.translationService.translate('rpcOptDefault')}</option>
                         <option value="artist" data-template="{artist}" data-i18n="rpcOptArtist">${this.translationService.translate('rpcOptArtist')}</option>
                         <option value="artistTitle" data-template="{artist} — {title}" data-i18n="rpcOptArtistTitle">${this.translationService.translate('rpcOptArtistTitle')}</option>
                         <option value="titleArtist" data-template="{title} — {artist}" data-i18n="rpcOptTitleArtist">${this.translationService.translate('rpcOptTitleArtist')}</option>
                         <option value="elapsed" data-template="{elapsed}" data-i18n="rpcOptElapsed">${this.translationService.translate('rpcOptElapsed')}</option>
                         <option value="elapsedDuration" data-template="{elapsed} / {duration}" data-i18n="rpcOptElapsedDuration">${this.translationService.translate('rpcOptElapsedDuration')}</option>
-                        <option value="volume" data-template="🔊 {volume}" data-i18n="rpcOptVolume">${this.translationService.translate('rpcOptVolume')}</option>
                         <option value="custom" data-i18n="rpcOptCustom">${this.translationService.translate('rpcOptCustom')}</option>
                     </select>
                 </div>
                 <div class="setting-item" id="rpcStateTemplateWrap" style="display:none">
                     <span></span>
-                    <input type="text" class="textInput" id="rpcStateTemplate" value="${String(this.store.get('rpcStateTemplate', '')).replace(/"/g, '&quot;')}" placeholder="{artist}" style="width: 230px">
+                    <input type="text" class="textInput" id="rpcStateTemplate" value="${escapeSettingsAttribute(this.getSetting('rpcStateTemplate', ''))}" placeholder="{artist}" style="width: 230px">
                 </div>
                 <div class="description" data-i18n="rpcTemplateDescription">${this.translationService.translate('rpcTemplateDescription')}</div>
                 <div class="setting-item">
                     <span data-i18n="rpcProgress">${this.translationService.translate('rpcProgress')}</span>
                     <select id="rpcProgressType" class="theme-selector">
-                        <option value="bar" ${this.store.get('rpcProgressType', 'bar') === 'bar' ? 'selected' : ''}>${this.translationService.translate('rpcProgressBar')}</option>
-                        <option value="text" ${this.store.get('rpcProgressType', 'bar') === 'text' ? 'selected' : ''}>${this.translationService.translate('rpcProgressText')}</option>
-                        <option value="none" ${this.store.get('rpcProgressType', 'bar') === 'none' ? 'selected' : ''}>${this.translationService.translate('rpcProgressNone')}</option>
+                        <option value="bar" ${this.getSetting('rpcProgressType', 'bar') === 'bar' ? 'selected' : ''}>${this.translationService.translate('rpcProgressBar')}</option>
+                        <option value="text" ${this.getSetting('rpcProgressType', 'bar') === 'text' ? 'selected' : ''}>${this.translationService.translate('rpcProgressText')}</option>
+                        <option value="none" ${this.getSetting('rpcProgressType', 'bar') === 'none' ? 'selected' : ''}>${this.translationService.translate('rpcProgressNone')}</option>
                     </select>
                 </div>
                 <div class="setting-item">
                     <span data-i18n="rpcImage">${this.translationService.translate('rpcImage')}</span>
                     <select id="rpcImageType" class="theme-selector">
-                        <option value="artwork" ${this.store.get('rpcImageType', 'artwork') === 'artwork' ? 'selected' : ''}>${this.translationService.translate('rpcImageArtwork')}</option>
-                        <option value="logo" ${this.store.get('rpcImageType', 'artwork') === 'logo' ? 'selected' : ''}>${this.translationService.translate('rpcImageLogo')}</option>
-                        <option value="none" ${this.store.get('rpcImageType', 'artwork') === 'none' ? 'selected' : ''}>${this.translationService.translate('rpcImageNone')}</option>
+                        <option value="artwork" ${this.getSetting('rpcImageType', 'artwork') === 'artwork' ? 'selected' : ''}>${this.translationService.translate('rpcImageArtwork')}</option>
+                        <option value="logo" ${this.getSetting('rpcImageType', 'artwork') === 'logo' ? 'selected' : ''}>${this.translationService.translate('rpcImageLogo')}</option>
+                        <option value="none" ${this.getSetting('rpcImageType', 'artwork') === 'none' ? 'selected' : ''}>${this.translationService.translate('rpcImageNone')}</option>
                     </select>
                 </div>
                 <div class="setting-item">
                     <span data-i18n="rpcCustomButton">${this.translationService.translate('rpcCustomButton')}</span>
                     <div>
-                        <input type="text" class="textInput" id="rpcCustomButtonLabel" value="${String(this.store.get('rpcCustomButtonLabel', '')).replace(/"/g, '&quot;')}" placeholder="${this.translationService.translate('rpcCustomButtonLabelPlaceholder')}" data-i18n-placeholder="rpcCustomButtonLabelPlaceholder" style="width: 120px">
-                        <input type="text" class="textInput" id="rpcCustomButtonUrl" value="${String(this.store.get('rpcCustomButtonUrl', '')).replace(/"/g, '&quot;')}" placeholder="${this.translationService.translate('rpcCustomButtonUrlPlaceholder')}" data-i18n-placeholder="rpcCustomButtonUrlPlaceholder" style="width: 210px">
+                        <input type="text" class="textInput" id="rpcCustomButtonLabel" value="${escapeSettingsAttribute(this.getSetting('rpcCustomButtonLabel', ''))}" placeholder="${this.translationService.translate('rpcCustomButtonLabelPlaceholder')}" data-i18n-placeholder="rpcCustomButtonLabelPlaceholder" style="width: 120px">
+                        <input type="text" class="textInput" id="rpcCustomButtonUrl" value="${escapeSettingsAttribute(this.getSetting('rpcCustomButtonUrl', ''))}" placeholder="${this.translationService.translate('rpcCustomButtonUrlPlaceholder')}" data-i18n-placeholder="rpcCustomButtonUrlPlaceholder" style="width: 210px">
                     </div>
                 </div>
                 <div class="setting-item">
                     <span data-i18n="rpcIdle">${this.translationService.translate('rpcIdle')}</span>
-                    <input type="text" class="textInput" id="rpcIdleText" value="${String(this.store.get('rpcIdleText', '')).replace(/"/g, '&quot;')}" placeholder="${this.translationService.translate('rpcIdleTextPlaceholder')}" data-i18n-placeholder="rpcIdleTextPlaceholder" style="width: 230px">
+                    <input type="text" class="textInput" id="rpcIdleText" value="${escapeSettingsAttribute(this.getSetting('rpcIdleText', ''))}" placeholder="${this.translationService.translate('rpcIdleTextPlaceholder')}" data-i18n-placeholder="rpcIdleTextPlaceholder" style="width: 230px">
                 </div>
                 <div class="setting-item">
                     <span data-i18n="enableRichPresencePreview">${this.translationService.translate('enableRichPresencePreview')}</span>
                     <label class="toggle">
                         <input type="checkbox" id="richPresencePreviewEnabled" ${
-                            this.store.get('richPresencePreviewEnabled', false) ? 'checked' : ''
+                            this.getSetting('richPresencePreviewEnabled', false) ? 'checked' : ''
                         }>
                         <span class="slider"></span>
                     </label>
@@ -1384,13 +1474,13 @@ export class SettingsManager {
                 <div class="description" data-i18n="richPresencePreviewDescription">${this.translationService.translate('richPresencePreviewDescription')}</div>
                 
                 <div class="preview-container" id="presencePreviewContainer" style="display: ${
-                    this.store.get('richPresencePreviewEnabled', false) ? 'block' : 'none'
+                    this.getSetting('richPresencePreviewEnabled', false) ? 'block' : 'none'
                 }">
                     <div class="preview-panel">
                         <div class="preview-header-inline">
                             <span class="preview-title-inline" data-i18n="richPresencePreviewTitle">${this.translationService.translate('richPresencePreviewTitle')}</span>
                         </div>
-                        <div class="discord-preview">
+                        <div class="setting-item"><span data-i18n="rpcPreviewMode">${this.translationService.translate('rpcPreviewMode')}</span><select id="rpcPreviewMode" class="theme-selector"><option value="live" data-i18n="rpcLive">${this.translationService.translate('rpcLive')}</option><option value="playing" data-i18n="rpcPlayingSample">${this.translationService.translate('rpcPlayingSample')}</option><option value="paused" data-i18n="paused">${this.translationService.translate('paused')}</option></select></div><div class="discord-preview">
                             <div class="activity-section-preview" id="activitySectionPreview">
                                 <div class="no-activity-preview" id="noActivityPreview" data-i18n="noActivityToShow">
                                     ${this.translationService.translate('noActivityToShow')}
@@ -1463,30 +1553,23 @@ export class SettingsManager {
                 <div class="description" data-i18n="resetAllDescription">${this.translationService.translate('resetAllDescription')}</div>
             </div>
         </div>
+            <div class="settings-footer" id="settings-footer"></div>
+        </main></div>
         <script>
             ${this.getJavaScript()}
         </script>
         <script>
-            // animation handling
-            document.addEventListener('DOMContentLoaded', () => {
-                document.body.classList.remove('visible');
-            });
-
             // handle close button animation
             document.getElementById('close-settings').addEventListener('click', (e) => {
                 e.preventDefault();
                 document.body.classList.remove('visible');
-                setTimeout(() => {
-                    ipcRenderer.send('toggle-settings');
-                }, 300);
+                ipcRenderer.send('toggle-settings');
+            });
+            document.addEventListener('keydown', event => {
+                if (event.key === 'Escape' || event.key === 'F1') { event.preventDefault(); ipcRenderer.send('toggle-settings'); }
             });
 
-            // listen for messages
-            window.addEventListener('message', (event) => {
-                if (event.data === 'hidePanel') {
-                    console.log('hidePanel');
-                }
-            });
+
         </script>`;
     }
 
@@ -1501,6 +1584,110 @@ export class SettingsManager {
                 openExternal: (url) => window.settingsAPI.openExternal(url),
                 openPath: (targetPath) => window.settingsAPI.openPath(targetPath),
             };
+
+            window.__t = ${JSON.stringify(this.translationService.getTranslations())};
+            const menuSections = [];
+            let activeSettingsSection = 0;
+            let refreshVisualOptions = () => {};
+            let prepareVisualSearch = () => {};
+            let filteringSearch = false;
+            const settingsSearch = document.getElementById('settings-search');
+            const normalizeSearch = value => String(value || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLocaleLowerCase();
+            function filterSettingsSearch() {
+                if (filteringSearch || !menuSections.length) return;
+                filteringSearch = true;
+                try {
+                    const query = normalizeSearch(settingsSearch.value).trim();
+                    const words = query.split(/\\s+/).filter(Boolean);
+                    const matches = text => words.every(word => normalizeSearch(text).includes(word));
+                    const panel = document.querySelector('.settings-panel');
+                    panel.classList.toggle('is-searching', Boolean(query));
+                    panel.querySelectorAll('[data-search-hidden]').forEach(node => node.removeAttribute('data-search-hidden'));
+                    panel.querySelectorAll('.settings-search-match,.settings-search-open').forEach(node => node.classList.remove('settings-search-match','settings-search-open'));
+                    if (query) prepareVisualSearch();
+                    let found = 0;
+                    menuSections.forEach((section, index) => {
+                        const {group, button} = section;
+                        if (!query) { group.hidden = index !== activeSettingsSection; button.hidden = false; group.querySelectorAll('.visual-options button').forEach(node => node.hidden = false); return; }
+                        const titleMatch = matches(button.textContent);
+                        let hit = false;
+                        if (group.id === 'visualization-settings') {
+                            for (const card of group.querySelectorAll('.visual-options button')) { const match = titleMatch || matches(card.getAttribute('aria-label') || card.textContent); card.hidden = !match; hit ||= match; }
+                        } else {
+                            const rows = [...group.querySelectorAll('.setting-item')].filter(row => !row.hidden);
+                            for (const row of rows) {
+                                const nodes = [row]; let next = row.nextElementSibling;
+                                while (next?.classList.contains('description')) { nodes.push(next); next = next.nextElementSibling; }
+                                const match = titleMatch || matches(nodes.map(node => node.textContent).join(' '));
+                                nodes.forEach(node => node.dataset.searchHidden = String(!match));
+                                if (match) {
+                                    hit = true; row.classList.add('settings-search-match');
+                                    for (let parent = row.parentElement; parent && parent !== group; parent = parent.parentElement) if (getComputedStyle(parent).display === 'none') parent.classList.add('settings-search-open');
+                                }
+                            }
+                            if (!rows.length) hit = titleMatch || matches(group.textContent);
+                        }
+                        group.hidden = !hit; button.hidden = !hit; if (hit) found++;
+                    });
+                    const empty = document.getElementById('settings-search-empty');
+                    empty.textContent = tr('settingsSearchEmpty','Nothing found'); empty.hidden = !query || found > 0;
+                    document.getElementById('settings-heading').textContent = query ? tr('settingsSearchResults','Search results') : menuSections[activeSettingsSection]?.button.textContent || tr('settingsTitle','Settings');
+                } finally { filteringSearch = false; }
+            }
+            function refreshSettingsMenuLabels() {
+                menuSections.forEach((section, index) => { section.button.textContent = section.group.querySelector('h2')?.textContent.trim() || tr('settingsTitle','Settings'); section.button.setAttribute('aria-current', index === activeSettingsSection ? 'page' : 'false'); });
+                refreshVisualOptions(); filterSettingsSearch();
+            }
+            function initializeSettingsMenu() {
+                const panel = document.querySelector('.settings-panel');
+                const selector = document.getElementById('visualizerMode');
+                const row = selector.closest('.setting-item'); const description = row.nextElementSibling;
+                const visual = document.createElement('div'); visual.className = 'setting-group'; visual.id = 'visualization-settings';
+                const heading = document.createElement('h2'); heading.dataset.i18n = 'visualization'; heading.textContent = tr('visualization','Visualization');
+                visual.append(heading,row); row.hidden = true;
+                if (description?.classList.contains('description')) visual.append(description);
+                panel.insertBefore(visual,panel.children[1]);
+                const categories = document.createElement('div'); categories.className = 'visual-categories';
+                const options = document.createElement('div'); options.className = 'visual-options';
+                let category = '__all__';
+                const groupId = group => group.getAttribute('data-i18n-label') || group.label;
+                function paintOptions() {
+                    options.replaceChildren();
+                    for (const option of selector.options) {
+                        const group = option.parentElement.tagName === 'OPTGROUP' ? groupId(option.parentElement) : '__control__';
+                        if (category !== '__all__' && group !== category) continue;
+                        const button = document.createElement('button'); button.type = 'button'; button.textContent = option.textContent;
+                        button.dataset.mode = option.value; button.setAttribute('aria-pressed',String(selector.value === option.value));
+                        button.addEventListener('click',()=>{selector.value=option.value;selector.dispatchEvent(new Event('change',{bubbles:true}));}); options.append(button);
+                    }
+                    categories.querySelectorAll('button').forEach(button=>button.setAttribute('aria-pressed',String(button.dataset.category===category)));
+                    filterSettingsSearch();
+                }
+                refreshVisualOptions = () => {
+                    categories.replaceChildren();
+                    const groups=[...selector.querySelectorAll('optgroup')];
+                    if(category!=='__all__'&&!groups.some(group=>groupId(group)===category))category='__all__';
+                    const entries=[{id:'__all__',title:tr('visualizationAll','All')},...groups.map(group=>({id:groupId(group),title:group.label}))];
+                    for(const entry of entries){const button=document.createElement('button');button.type='button';button.dataset.category=entry.id;button.textContent=entry.title;button.addEventListener('click',()=>{category=entry.id;paintOptions();});categories.append(button);}paintOptions();
+                };
+                prepareVisualSearch = () => {if(category!=='__all__'){category='__all__';refreshVisualOptions();}};
+                selector.addEventListener('change',paintOptions);visual.append(categories,options);refreshVisualOptions();
+                const apply=document.getElementById('applyChanges');const applyGroup=apply.closest('.setting-group');document.getElementById('settings-footer').append(apply);applyGroup.remove();
+                const nav=document.getElementById('settings-nav');
+                for(const group of panel.querySelectorAll(':scope > .setting-group')){
+                    if(group.querySelector('#hidePromotions')){group.querySelector('h2').dataset.i18n='interfaceSettings';group.querySelector('h2').textContent=tr('interfaceSettings','Interface');}
+                    if(group.querySelector('#accountSelector')){group.querySelector('h2').dataset.i18n='accounts';group.querySelector('h2').textContent=tr('accounts','Accounts');}
+                    const button=document.createElement('button');button.type='button';const index=menuSections.length;menuSections.push({group,button});group.hidden=index!==0;
+                    button.addEventListener('click',()=>{settingsSearch.value='';activeSettingsSection=index;panel.scrollTop=0;refreshSettingsMenuLabels();});nav.append(button);
+                }
+                settingsSearch.addEventListener('input',()=>{panel.scrollTop=0;filterSettingsSearch();});
+                settingsSearch.addEventListener('keydown',event=>{if(event.key==='Escape'&&settingsSearch.value){event.preventDefault();event.stopPropagation();settingsSearch.value='';filterSettingsSearch();}});
+                document.addEventListener('keydown',event=>{if((event.ctrlKey||event.metaKey)&&event.key.toLowerCase()==='k'){event.preventDefault();settingsSearch.focus();settingsSearch.select();}});
+                refreshSettingsMenuLabels();
+            }
+            initializeSettingsMenu();
+            (${installVisualizationPreviews.toString()})(${JSON.stringify(nativeVisualizerShader)});
+            (${installVisualizationControls.toString()})(${JSON.stringify(normalizeVisualizationPreferences(this.getSetting('visualizerPreferences', {}), visualizationValues))}, ${normalizeVisualizationControls.toString()});
 
             // data loading functions
             async function loadCustomThemes() {
@@ -1556,7 +1743,7 @@ selector.appendChild(option);
                         nameEl.textContent = p.metadata.name || p.id;
                         if (hasHomepage) {
                             nameEl.dataset.homepage = p.metadata.homepage;
-                            nameEl.title = 'Open homepage';
+                            nameEl.title = tr('openHomepage', 'Open homepage');
                             nameEl.addEventListener('click', (e) => {
                                 e.stopPropagation();
                                 ipcRenderer.send('show-plugin-homepage-dialog', nameEl.dataset.homepage);
@@ -1597,7 +1784,7 @@ selector.appendChild(option);
                         if (p.metadata.author && p.metadata.author !== 'Unknown') {
                             const authorEl = document.createElement('div');
                             authorEl.className = 'plugin-author';
-                            authorEl.textContent = 'by ' + p.metadata.author;
+                            authorEl.textContent = tr('pluginByAuthor', 'by') + ' ' + p.metadata.author;
                             card.appendChild(authorEl);
                         }
 
@@ -1764,7 +1951,7 @@ selector.appendChild(option);
                     const label = document.getElementById('lyricsOpacityValue');
                     if (label) label.textContent = lyricsOpacityEl.value + '%';
                 };
-                lyricsOpacityEl.addEventListener('input', updateOpacityLabel);
+                lyricsOpacityEl.addEventListener('input', () => { updateOpacityLabel(); ipcRenderer.send('setting-changed', { key: 'lyricsOpacity', value: Number(lyricsOpacityEl.value) }); });
                 lyricsOpacityEl.addEventListener('change', () => {
                     updateOpacityLabel();
                     ipcRenderer.send('setting-changed', { key: 'lyricsOpacity', value: Number(lyricsOpacityEl.value) });
@@ -1776,7 +1963,7 @@ selector.appendChild(option);
                     const label = document.getElementById('lyricsFontSizeValue');
                     if (label) label.textContent = lyricsFontSizeEl.value + 'px';
                 };
-                lyricsFontSizeEl.addEventListener('input', updateFontLabel);
+                lyricsFontSizeEl.addEventListener('input', () => { updateFontLabel(); ipcRenderer.send('setting-changed', { key: 'lyricsFontSize', value: Number(lyricsFontSizeEl.value) }); });
                 lyricsFontSizeEl.addEventListener('change', () => {
                     updateFontLabel();
                     ipcRenderer.send('setting-changed', { key: 'lyricsFontSize', value: Number(lyricsFontSizeEl.value) });
@@ -1791,7 +1978,7 @@ selector.appendChild(option);
                     const label = document.getElementById('lyricsHideDelayValue');
                     if (label) label.textContent = Number(lyricsHideDelayEl.value).toFixed(1) + 's';
                 };
-                lyricsHideDelayEl.addEventListener('input', updateDelayLabel);
+                lyricsHideDelayEl.addEventListener('input', () => { updateDelayLabel(); ipcRenderer.send('setting-changed', { key: 'lyricsHideDelay', value: Number(lyricsHideDelayEl.value) }); });
                 lyricsHideDelayEl.addEventListener('change', () => {
                     updateDelayLabel();
                     ipcRenderer.send('setting-changed', { key: 'lyricsHideDelay', value: Number(lyricsHideDelayEl.value) });
@@ -1803,6 +1990,9 @@ selector.appendChild(option);
             document.getElementById('lanApiPort')?.addEventListener('change', (e) => {
                 ipcRenderer.send('setting-changed', { key: 'lanApiPort', value: e.target.value });
             });
+            document.getElementById('visualizerMode')?.addEventListener('change', (e) => {
+                ipcRenderer.send('setting-changed', { key: 'visualizerMode', value: e.target.value });
+            });
             document.getElementById('appLanguage')?.addEventListener('change', (e) => {
                 ipcRenderer.send('setting-changed', { key: 'appLanguage', value: e.target.value });
             });
@@ -1810,6 +2000,11 @@ selector.appendChild(option);
             document.getElementById('cacheAudioEnabled')?.addEventListener('change', (e) => {
                 ipcRenderer.send('setting-changed', { key: 'cacheAudioEnabled', value: e.target.checked });
             });
+            for (const key of ['cachePagesEnabled', 'restorePagePositionEnabled']) {
+                document.getElementById(key)?.addEventListener('change', (e) => {
+                    ipcRenderer.send('setting-changed', { key, value: e.target.checked });
+                });
+            }
 
             document.getElementById('prefetchNextEnabled')?.addEventListener('change', (e) => {
                 ipcRenderer.send('setting-changed', { key: 'prefetchNextEnabled', value: e.target.checked });
@@ -1857,11 +2052,20 @@ selector.appendChild(option);
                 });
             }
 
+            const headerWrap = document.getElementById('rpcHeaderTextWrap');
+            const syncHeaderInput = () => { if(headerWrap) headerWrap.hidden=document.getElementById('rpcHeaderPreset').value!=='custom'; };
+            syncHeaderInput();
+            ['rpcHeaderPreset','rpcPauseOrder','rpcSwapLines'].forEach(id=>{
+                document.getElementById(id)?.addEventListener('change',e=>{
+                    syncHeaderInput();
+                    ipcRenderer.send('setting-changed',{key:id,value:e.target.type==='checkbox'?e.target.checked:e.target.value});
+                });
+            });
             // --- discord rpc customization ---
             document.getElementById('rpcHideTitles')?.addEventListener('change', (e) => {
                 ipcRenderer.send('setting-changed', { key: 'rpcHideTitles', value: e.target.checked });
             });
-            ['rpcDetailsTemplate', 'rpcStateTemplate', 'rpcIdleText', 'rpcCustomButtonLabel', 'rpcCustomButtonUrl'].forEach((id) => {
+            ['rpcHeaderText', 'rpcDetailsTemplate', 'rpcStateTemplate', 'rpcIdleText', 'rpcCustomButtonLabel', 'rpcCustomButtonUrl'].forEach((id) => {
                 document.getElementById(id)?.addEventListener('change', (e) => {
                     ipcRenderer.send('setting-changed', { key: id, value: e.target.value });
                 });
@@ -1936,7 +2140,7 @@ selector.appendChild(option);
                     const fmtMB = data.bytes >= 1048576 ? (data.bytes / 1048576).toFixed(1) + ' MB' : Math.round(data.bytes / 1024) + ' KB';
                     let html =
                         '<div style="opacity:.7;margin-bottom:8px">mp3: <b>' + data.counts.audio + '</b> · hls: <b>' +
-                        data.counts.hls + '</b> · art: <b>' + data.counts.art + '</b> · pages: <b>' + data.counts.api +
+                        data.counts.hls + '</b> · ' + escapeHtml(tr('cacheArtworkCount', 'artwork')) + ': <b>' + data.counts.art + '</b> · ' + escapeHtml(tr('cachePagesCount', 'pages')) + ': <b>' + data.counts.api +
                         '</b> · ' + escapeHtml(tr('cacheSize', 'Used')) + ': <b>' + fmtMB + '</b></div>';
                     if (!data.entries.length) {
                         html += '<div>' + escapeHtml(tr('cacheContentsEmpty', 'Cache is empty so far')) + '</div>';
@@ -2111,25 +2315,6 @@ selector.appendChild(option);
                 }
             });
 
-            document.getElementById('lastFmEnabled')?.addEventListener('change', (e) => {
-                const isEnabled = e.target.checked;
-                document.getElementById('lastFmFields').style.display = isEnabled ? 'block' : 'none';
-                ipcRenderer.send('setting-changed', { key: 'lastFmEnabled', value: isEnabled });
-            });
-
-            document.getElementById('lastFmApiKey')?.addEventListener('change', (e) => {
-                ipcRenderer.send('setting-changed', { key: 'lastFmApiKey', value: e.target.value });
-            });
-
-            document.getElementById('lastFmSecret')?.addEventListener('change', (e) => {
-                ipcRenderer.send('setting-changed', { key: 'lastFmSecret', value: e.target.value });
-            });
-
-            document.getElementById('createLastFmApiKey')?.addEventListener('click', (e) => {
-                e.preventDefault();
-                shell.openExternal('https://www.last.fm/api/account/create');
-            });
-
             document.getElementById('webhookEnabled')?.addEventListener('change', (e) => {
                 const isEnabled = e.target.checked;
                 document.getElementById('webhookFields').style.display = isEnabled ? 'block' : 'none';
@@ -2190,9 +2375,6 @@ selector.appendChild(option);
                 ipcRenderer.send('setting-changed', { key: 'trackParserEnabled', value: e.target.checked });
             });
 
-            document.getElementById('autoUpdaterEnabled')?.addEventListener('change', (e) => {
-                ipcRenderer.send('setting-changed', { key: 'autoUpdaterEnabled', value: e.target.checked });
-            });
 
             document.getElementById('richPresencePreviewEnabled')?.addEventListener('change', (e) => {
                 const isEnabled = e.target.checked;
@@ -2209,6 +2391,7 @@ selector.appendChild(option);
 
             document.getElementById('displaySCSmallIcon')?.addEventListener('change', (e) => {
                 ipcRenderer.send('setting-changed', { key: 'displaySCSmallIcon', value: e.target.checked });
+                ipcRenderer.send('presence-preview-request');
             });
 
             document.getElementById('adBlocker')?.addEventListener('change', (e) => {
@@ -2223,17 +2406,40 @@ selector.appendChild(option);
                 ipcRenderer.send('setting-changed', { key: 'displayButtons', value: e.target.checked });
             });
 
-            document.getElementById('useArtistInStatusLineToggle')?.addEventListener('change', (e) => {
-                const useState = e.target.checked;
-                ipcRenderer.send('setting-changed', { key: 'statusDisplayType', value: useState ? 1 : 0 });
-            });
-
             document.getElementById('applyChanges')?.addEventListener('click', () => {
                 ipcRenderer.send('apply-changes');
             });
 
             // rich presence preview logic
             let currentTrack = null;
+            let previewSource = null;
+            const previewPanel = document.getElementById('presencePreviewContainer');
+            const previewToggle = document.getElementById('richPresencePreviewEnabled')?.closest('.setting-item');
+            const discordHeading = previewPanel?.closest('.setting-group')?.querySelector('h2');
+            if (discordHeading && previewPanel && previewToggle) {
+                discordHeading.after(previewToggle,previewPanel);
+            }
+            const previewGroup=previewPanel?.closest('.setting-group');
+            const previewDock=document.createElement('aside');
+            previewDock.className='rpc-preview-dock';
+            previewDock.hidden=true;
+            const dockShell=document.querySelector('.settings-shell');
+            dockShell?.append(previewDock);
+            const dockBreakpoint=window.matchMedia('(min-width:1200px)');
+            const syncPreviewDock=()=>{
+                const enabled=!!document.getElementById('richPresencePreviewEnabled')?.checked;
+                const visible=enabled && previewGroup && !previewGroup.hidden;
+                const detached=!!visible && dockBreakpoint.matches;
+                if(detached && previewPanel?.parentElement!==previewDock)previewDock.append(previewPanel);
+                else if(!detached && previewPanel?.parentElement===previewDock)previewToggle.after(previewPanel);
+                previewDock.hidden=!detached;
+                dockShell?.classList.toggle('has-rpc-dock',detached);
+            };
+            if(previewGroup)new MutationObserver(syncPreviewDock).observe(previewGroup,{attributes:true,attributeFilter:['hidden']});
+            document.getElementById('richPresencePreviewEnabled')?.addEventListener('change',syncPreviewDock);
+            dockBreakpoint.addEventListener('change',syncPreviewDock);
+            syncPreviewDock();
+
             let progressInterval = null;
 
             function parseTimeToMs(time) {
@@ -2279,10 +2485,10 @@ selector.appendChild(option);
 
             function createPlayingPreview(trackInfo, options) {
                 const fragment = document.createDocumentFragment();
-                fragment.appendChild(createTextElement('activity-header-preview', 'Listening to SoundCloud'));
+                fragment.appendChild(createTextElement('activity-header-preview', tr('previewListening', 'Listening to SoundCloud').replace('SoundCloud', trackInfo.rpcPreview?.name || 'SoundCloud')));
 
                 // exact strings Discord will show (sent by main via rpcPreview)
-                const p = trackInfo.rpcPreview && trackInfo.rpcPreview.playing ? trackInfo.rpcPreview : null;
+                const p = trackInfo.rpcPreview || null;
 
                 const row = document.createElement('div');
                 if (options.inlineRow) {
@@ -2308,7 +2514,7 @@ selector.appendChild(option);
                 if (artworkUrl) {
                     const img = document.createElement('img');
                     img.src = artworkUrl;
-                    img.alt = 'Track artwork';
+                    img.alt = tr('trackArtwork', 'Track artwork');
                     img.addEventListener('error', () => {
                         img.style.display = 'none';
                     });
@@ -2330,13 +2536,13 @@ selector.appendChild(option);
 
                 const details = document.createElement('div');
                 details.className = 'activity-details-preview';
-                details.appendChild(
-                    createTextElement('activity-name-preview', p ? p.details : safeText(trackInfo.title, 'Unknown Track')),
+                if (!p || p.details) details.appendChild(
+                    createTextElement('activity-name-preview', p ? p.details : safeText(trackInfo.title, tr('unknownTrack', 'Unknown track'))),
                 );
-                details.appendChild(
+                if (!p || p.state) details.appendChild(
                     createTextElement(
                         'activity-details-text-preview',
-                        p ? p.state : 'by ' + safeText(trackInfo.author, 'Unknown Artist'),
+                        p ? p.state : tr('pluginByAuthor', 'by') + ' ' + safeText(trackInfo.author, tr('unknownArtist', 'Unknown artist')),
                     ),
                 );
 
@@ -2371,10 +2577,10 @@ selector.appendChild(option);
                     const buttons = document.createElement('div');
                     buttons.className = 'activity-buttons-preview';
                     const previewButtons = p && Array.isArray(p.buttons) && p.buttons.length ? p.buttons : null;
-                    (previewButtons || [{ label: 'Listen on SoundCloud', url: trackUrl }]).forEach((b) => {
+                    (previewButtons || [{ label: tr('listenOnSoundcloud', 'Listen on SoundCloud'), url: trackUrl }]).forEach((b) => {
                         const button = document.createElement('button');
                         button.className = 'activity-button-preview';
-                        button.textContent = b.label || 'Open';
+                        button.textContent = b.label || tr('open', 'Open');
                         const href = safeRemoteUrl(b.url || '') || trackUrl;
                         button.addEventListener('click', () => shell.openExternal(href));
                         buttons.appendChild(button);
@@ -2389,35 +2595,22 @@ selector.appendChild(option);
             }
 
             function createPausedPreview(options) {
-                const fragment = document.createDocumentFragment();
-                fragment.appendChild(createTextElement('activity-header-preview', 'Using SoundCloud'));
-
-                const row = document.createElement('div');
-                if (options.inlineRow) {
-                    row.style.display = 'flex';
-                    row.style.alignItems = 'flex-start';
-                    row.style.gap = '12px';
-                } else {
-                    row.className = 'activity-row-preview';
-                }
-
-                const imageWrap = document.createElement('div');
-                imageWrap.className = 'activity-image-preview';
-                const details = document.createElement('div');
-                details.className = 'activity-details-preview';
-                const idleLabel =
-                    options.idleLabel ||
-                    (window.__t && window.__t.paused) ||
-                    'Paused';
-                details.appendChild(createTextElement('activity-details-text-preview', idleLabel));
-                row.appendChild(imageWrap);
-                row.appendChild(details);
-                fragment.appendChild(row);
+                const fragment = createPlayingPreview(currentTrack, {
+                    ...options,displaySCSmallIcon:!!currentTrack.rpcPreview?.smallImageKey,
+                });
+                fragment.querySelector('.progress-bar-container-preview')?.remove();
+                fragment.querySelector('.activity-buttons-preview')?.remove();
                 return fragment;
             }
 
             function updatePreview(trackInfo) {
+                previewSource = trackInfo;
                 currentTrack = trackInfo;
+                const viewMode = document.getElementById('rpcPreviewMode')?.value || 'live';
+                if (trackInfo && viewMode !== 'live') {
+                    trackInfo = {...trackInfo,isPlaying:viewMode==='playing',rpcPreview:viewMode==='playing'?trackInfo.rpcPlayingPreview:trackInfo.rpcPausedPreview};
+                    currentTrack = trackInfo;
+                }
                 const activitySection = document.getElementById('activitySectionPreview');
                 const noActivity = document.getElementById('noActivityPreview');
 
@@ -2425,7 +2618,7 @@ selector.appendChild(option);
                 const displaySCSmallIcon = document.getElementById('displaySCSmallIcon')?.checked || false;
                 const displayButtons = document.getElementById('displayButtons')?.checked || false;
 
-                if (!trackInfo || (!trackInfo.isPlaying && !displayWhenIdling)) {
+                if (!trackInfo || (!trackInfo.isPlaying && !displayWhenIdling && viewMode==='live')) {
                     if (noActivity) noActivity.style.display = 'block';
                     const existingContent = activitySection?.querySelector('.activity-content-preview');
                     if (existingContent) existingContent.remove();
@@ -2448,7 +2641,7 @@ selector.appendChild(option);
                         inlineRow: true,
                     }));
                     startProgressUpdate(trackInfo);
-                } else if (displayWhenIdling) {
+                } else if (displayWhenIdling || viewMode==='paused') {
                     activityContent.appendChild(
                         createPausedPreview({
                             inlineRow: false,
@@ -2492,11 +2685,13 @@ selector.appendChild(option);
                 progressInterval = setInterval(updateProgress, 1000);
             }
 
+            document.getElementById('rpcPreviewMode')?.addEventListener('change',()=>{if(previewSource)updatePreview(previewSource)});
             // external event triggers
             ipcRenderer.on('presence-preview-update', (_, trackInfo) => {
                 updatePreview(trackInfo);
             });
 
+            ipcRenderer.send('presence-preview-request');
             ipcRenderer.on('theme-changed', (_, isDark) => {
                 const dm = document.getElementById('darkMode');
                 if (dm) dm.checked = isDark;
@@ -2532,8 +2727,18 @@ selector.appendChild(option);
                             element.setAttribute('title', translations[key]);
                         }
                     });
+                    document.querySelectorAll('[data-i18n-label]').forEach(element => {
+                        const key = element.getAttribute('data-i18n-label');
+                        if (key && translations[key]) element.label = translations[key];
+                    });
+                    document.querySelectorAll('[data-i18n-aria-label]').forEach(element => {
+                        const key = element.getAttribute('data-i18n-aria-label');
+                        if (key && translations[key]) element.setAttribute('aria-label', translations[key]);
+                    });
+                    refreshSettingsMenuLabels();
                 });
             });
+            (${installSettingsPersistence.toString()})();
         `;
     }
 
@@ -2550,11 +2755,12 @@ selector.appendChild(option);
             `);
             // trigger translation updates when panel is shown
             view.webContents.send('update-translations');
-            const isDark = this.store.get('theme', 'dark') === 'dark';
+            const isDark = this.getSetting('theme', 'dark') === 'dark';
             view.webContents.send('theme-changed', isDark);
+            view.webContents.focus();
         };
 
-        if (wasCreated) {
+        if (wasCreated || !this.contentReady) {
             view.webContents.once('did-finish-load', applyShowState);
         } else {
             applyShowState();
@@ -2563,12 +2769,18 @@ selector.appendChild(option);
 
     private hide(): void {
         if (!this.view) return;
-        this.view.webContents.executeJavaScript(`
-            document.body.classList.remove('visible');
-            setTimeout(() => {
-                window.postMessage('hidePanel', '*');
-            }, 300);
-        `);
+        this.isVisible = false;
+        const view = this.view;
+        view.setBounds({ x: 0, y: -10000, width: 0, height: 0 });
+        view.webContents
+            .executeJavaScript(
+                "window.dispatchEvent(new Event('settings-flush-request'));document.body.classList.remove('visible')",
+            )
+            .catch(() => undefined)
+            .finally(() => {
+                if (this.useMacOptimizations && !this.isVisible && this.view === view) this.teardownView();
+            });
+        this.parentWindow.focus();
     }
 
     public setThemeColors(colors: ThemeColors | null): void {
@@ -2609,6 +2821,7 @@ selector.appendChild(option);
             return;
         }
         if (!this.view) return;
+        this.contentReady = false;
         this.view.webContents.loadURL(`data:text/html,${encodeURIComponent(this.getHtml())}`);
     }
 

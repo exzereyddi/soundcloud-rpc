@@ -5,6 +5,9 @@ const ipcRenderer = {
     on: (channel, listener) => window.headerAPI.on(channel, (...args) => listener(null, ...args)),
 };
 const platform = window.headerAPI.platform;
+ipcRenderer.on('visualizer-chrome-state', (_event, active) => {
+    document.documentElement.classList.toggle('visualizer-fullpage', active === true);
+});
 
 // localized UI strings (titles/tooltips), refreshed on language change
 let uiStrings = {};
